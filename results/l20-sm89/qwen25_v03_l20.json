@@ -1,0 +1,241 @@
+{
+  "experiment": "Qwen2.5-1.5B-Instruct v0.3: Plato-Spec Self-Speculation, SIGReg Paradox & Sharpening Tax",
+  "elapsed_sec": 210.84,
+  "exp1_plato_spec_self_speculative": {
+    "baseline_28layer_greedy_ms": 3791.66,
+    "baseline_28layer_tokens_per_sec": 67.52,
+    "total_generated_tokens": 256,
+    "draft_depth_sweep": [
+      {
+        "draft_layers": 16,
+        "total_layers": 28,
+        "gamma": 4,
+        "modes": {
+          "naive_early_exit": {
+            "draft_accept_rate": 0.0127,
+            "mean_committed_tokens_per_cycle": 1.053,
+            "total_ms": 10227.88,
+            "tokens_per_sec": 25.03,
+            "wallclock_speedup_vs_greedy": 0.371,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          },
+          "plato_spec_ridge": {
+            "draft_accept_rate": 0.0628,
+            "mean_committed_tokens_per_cycle": 1.202,
+            "total_ms": 9034.7,
+            "tokens_per_sec": 28.34,
+            "wallclock_speedup_vs_greedy": 0.42,
+            "bit_exact_prompts": "2/4",
+            "lossless_exact": false
+          },
+          "closed_form_ridge_lens": {
+            "draft_accept_rate": 0.0478,
+            "mean_committed_tokens_per_cycle": 1.158,
+            "total_ms": 9376.6,
+            "tokens_per_sec": 27.3,
+            "wallclock_speedup_vs_greedy": 0.404,
+            "bit_exact_prompts": "2/4",
+            "lossless_exact": false
+          }
+        }
+      },
+      {
+        "draft_layers": 20,
+        "total_layers": 28,
+        "gamma": 4,
+        "modes": {
+          "naive_early_exit": {
+            "draft_accept_rate": 0.0667,
+            "mean_committed_tokens_per_cycle": 1.213,
+            "total_ms": 10227.78,
+            "tokens_per_sec": 25.03,
+            "wallclock_speedup_vs_greedy": 0.371,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          },
+          "plato_spec_ridge": {
+            "draft_accept_rate": 0.1174,
+            "mean_committed_tokens_per_cycle": 1.362,
+            "total_ms": 9279.85,
+            "tokens_per_sec": 27.59,
+            "wallclock_speedup_vs_greedy": 0.409,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          },
+          "closed_form_ridge_lens": {
+            "draft_accept_rate": 0.0768,
+            "mean_committed_tokens_per_cycle": 1.243,
+            "total_ms": 10287.48,
+            "tokens_per_sec": 24.88,
+            "wallclock_speedup_vs_greedy": 0.369,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          }
+        }
+      },
+      {
+        "draft_layers": 22,
+        "total_layers": 28,
+        "gamma": 4,
+        "modes": {
+          "naive_early_exit": {
+            "draft_accept_rate": 0.177,
+            "mean_committed_tokens_per_cycle": 1.542,
+            "total_ms": 8499.41,
+            "tokens_per_sec": 30.12,
+            "wallclock_speedup_vs_greedy": 0.446,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          },
+          "plato_spec_ridge": {
+            "draft_accept_rate": 0.211,
+            "mean_committed_tokens_per_cycle": 1.641,
+            "total_ms": 7934.02,
+            "tokens_per_sec": 32.27,
+            "wallclock_speedup_vs_greedy": 0.478,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          },
+          "closed_form_ridge_lens": {
+            "draft_accept_rate": 0.1162,
+            "mean_committed_tokens_per_cycle": 1.362,
+            "total_ms": 9550.18,
+            "tokens_per_sec": 26.81,
+            "wallclock_speedup_vs_greedy": 0.397,
+            "bit_exact_prompts": "3/4",
+            "lossless_exact": false
+          }
+        }
+      },
+      {
+        "draft_layers": 24,
+        "total_layers": 28,
+        "gamma": 4,
+        "modes": {
+          "naive_early_exit": {
+            "draft_accept_rate": 0.2518,
+            "mean_committed_tokens_per_cycle": 1.766,
+            "total_ms": 7781.27,
+            "tokens_per_sec": 32.9,
+            "wallclock_speedup_vs_greedy": 0.487,
+            "bit_exact_prompts": "4/4",
+            "lossless_exact": true
+          },
+          "plato_spec_ridge": {
+            "draft_accept_rate": 0.3083,
+            "mean_committed_tokens_per_cycle": 1.925,
+            "total_ms": 7116.61,
+            "tokens_per_sec": 35.97,
+            "wallclock_speedup_vs_greedy": 0.533,
+            "bit_exact_prompts": "4/4",
+            "lossless_exact": true
+          },
+          "closed_form_ridge_lens": {
+            "draft_accept_rate": 0.1845,
+            "mean_committed_tokens_per_cycle": 1.561,
+            "total_ms": 8761.13,
+            "tokens_per_sec": 29.22,
+            "wallclock_speedup_vs_greedy": 0.433,
+            "bit_exact_prompts": "4/4",
+            "lossless_exact": true
+          }
+        }
+      }
+    ]
+  },
+  "exp2_lejepa_sigreg_spectral_paradox": [
+    {
+      "layer": 14,
+      "ambient_dim": 1536,
+      "num_non_bos_fit_tokens": 902,
+      "d_eff_with_bos_sink": 1.0,
+      "d_eff_without_bos_sink": 90.32,
+      "top64_variance_explained": 0.5691,
+      "raw_anisotropic": {
+        "sigreg_epps_pulley": 0.01195,
+        "paraphrase_acc_at_1": 0.875
+      },
+      "full_1536d_unregularized_isotropic": {
+        "sigreg_epps_pulley": 0.0129,
+        "paraphrase_acc_at_1": 0.9167
+      },
+      "bottleneck_64d_subspace_isotropic": {
+        "sigreg_epps_pulley": 0.00049,
+        "paraphrase_acc_at_1": 0.8333
+      }
+    },
+    {
+      "layer": 22,
+      "ambient_dim": 1536,
+      "num_non_bos_fit_tokens": 902,
+      "d_eff_with_bos_sink": 1.01,
+      "d_eff_without_bos_sink": 69.31,
+      "top64_variance_explained": 0.5921,
+      "raw_anisotropic": {
+        "sigreg_epps_pulley": 0.01553,
+        "paraphrase_acc_at_1": 0.7917
+      },
+      "full_1536d_unregularized_isotropic": {
+        "sigreg_epps_pulley": 0.013,
+        "paraphrase_acc_at_1": 0.8333
+      },
+      "bottleneck_64d_subspace_isotropic": {
+        "sigreg_epps_pulley": 0.00049,
+        "paraphrase_acc_at_1": 0.6667
+      }
+    },
+    {
+      "layer": 28,
+      "ambient_dim": 1536,
+      "num_non_bos_fit_tokens": 902,
+      "d_eff_with_bos_sink": 11.79,
+      "d_eff_without_bos_sink": 11.76,
+      "top64_variance_explained": 0.7805,
+      "raw_anisotropic": {
+        "sigreg_epps_pulley": 0.03874,
+        "paraphrase_acc_at_1": 0.5417
+      },
+      "full_1536d_unregularized_isotropic": {
+        "sigreg_epps_pulley": 0.01317,
+        "paraphrase_acc_at_1": 0.8333
+      },
+      "bottleneck_64d_subspace_isotropic": {
+        "sigreg_epps_pulley": 0.00104,
+        "paraphrase_acc_at_1": 0.625
+      }
+    }
+  ],
+  "exp3_sharpening_tax_and_ptgs": {
+    "over_sharpened_tau0p15": {
+      "pass_at_k": {
+        "pass@1": 0.3906,
+        "pass@2": 0.5365,
+        "pass@4": 0.6394,
+        "pass@8": 0.6874,
+        "pass@16": 0.75
+      },
+      "mean_distinct_candidate_answers_per_problem": 3.62
+    },
+    "high_temp_exploratory_tau1p10": {
+      "pass_at_k": {
+        "pass@1": 0.2812,
+        "pass@2": 0.4219,
+        "pass@4": 0.5473,
+        "pass@8": 0.6535,
+        "pass@16": 0.75
+      },
+      "mean_distinct_candidate_answers_per_problem": 8.88
+    },
+    "ptgs_entropy_adaptive": {
+      "pass_at_k": {
+        "pass@1": 0.3516,
+        "pass@2": 0.4771,
+        "pass@4": 0.6211,
+        "pass@8": 0.7825,
+        "pass@16": 1.0
+      },
+      "mean_distinct_candidate_answers_per_problem": 6.75
+    }
+  }
+}

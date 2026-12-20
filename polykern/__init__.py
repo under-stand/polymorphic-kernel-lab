@@ -16,6 +16,15 @@ from polykern.plasd import (
     fit_orthogonal_procrustes_key,
     select_shared_kv_blocks_np,
 )
+from polykern.spec_and_spectrum import (
+    SelfSpecAnalyticalMetrics,
+    analyze_self_speculative_speedup,
+    apply_isotropic_whitening,
+    cramer_wold_epps_pulley_sigreg,
+    participation_ratio_effective_dim,
+    ptgs_entropy_adaptive_temperature,
+    unbiased_pass_at_k,
+)
 
 __all__ = [
     "AnalyticalBandwidthReport",
