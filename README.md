@@ -16,6 +16,9 @@ First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot
    * **Handwritten Triton 3.6 Native `tl.float8e4nv` Kernels (`128K` L2 Re-Capture)**: At `L = 131,072` (`B=4`), `Ark BF16` (`128.5 MiB > 96 MiB` L2) spills out of L20's L2 cache (`33.9 -> 188.4 µs`), whereas **`Ark Per-Tile FP8` (`64.5 MiB < 96 MiB` L2, `16x` KV compression)** re-captures L2 residency, achieving **`139.3 µs` cold (`11.10x` vs Dense BF16) and `41.19 µs` warm CUDA Graph (`34.90x` vs Dense BF16, `4.57x` vs `Ark BF16`, `cosine = 0.9998`)**.
    * **Three-Gauge `FP8` KV Triad on Real 28-Layer `Qwen2.5-1.5B-Instruct`**: Uncovers Layer 0's **`49.3x` QKV-bias Key DC offset (`||mu_K|| = 778.2` vs `||sigma_K|| = 15.8`)** and `E4M3FN` Hadamard Sink cancellation duality; combining Softmax Shift-Invariant Key Centering ($k_j - \mu_K$) + $H_{128}$ Hadamard + `BLOCK_N=64` Per-Tile FP8 slashes 28-layer KL divergence by **`334.4x` (`1.2834 -> 0.00384`)**, lifts Top-1 match to **`16/16` (`100%`)**, and flips `4K` 4-depth passkey recall from **`0/4` to `4/4` (`100%`) even at `16x` KV compression**.
    * **L2-Resident `16K`-Shortlist `Plato-EAGLE (OPD)` + Polymorphic `PLD` Cascade**: Exposes `Qwen2.5-1.5B`'s `151,936`-vocab `lm_head` L2 thrash (`445.1 MiB = 81.9%` of 1-layer draft weight bytes); replacing draft-only readout with an anti-leakage `48.0 MiB < 96 MiB` L2 shortlist + logit-margin dynamic halting + $O(1)$ variable-length `PLD` cascade breaks `v0.3`'s `0.543x` linear ceiling to reach **`1.477x` overall (`98.33 vs 66.58 tok/s`), `1.227x` open-domain, and `1.853x` grounded Agent/Code speedup (up to `2.839x`)** with **`1024/1024` (`100%`) lossless target verification**.
+6. **Production Calibration vs C++/CUDA `FlashInfer 0.6.11` & `PyTorch 2.11 SDPA`, 10th Fused Write Kernel, `PMST` Multiplexed Prefix-Trie Speculation & Full-28L CUDA-Graph Batch Crossover ([`QWEN25_V05_FLASHINFER_PMST.md`](results/l20-sm89/QWEN25_V05_FLASHINFER_PMST.md))**:
+   * **Zero-Strawman `FlashInfer 0.6.11` Head-to-Head + 10th Fused Epilogue Kernel**: Handwritten Triton 3.6 Dense BF16 matches C++ `FlashInfer 0.6.11` within **`0.02%` (`1,437.5 vs 1,437.2 µs`, `cos = 0.999993`)** at `128K`, while `Ark Per-Tile FP8` beats **`FlashInfer 0.6.11` C++ Paged FP8** (`512 MiB > 96 MiB` L2) by **`6.71x` cold and `17.99x` warm L2 (`41.08 vs 738.90 µs`)** and slashes `Qwen2.5-1.5B` Layer-0 FP8 RMSE by **`7.53x`**. Our 10th `@triton.jit` kernel fuses `RoPE + (k - mu_K) + H_128 + Tile-64 E4M3FN` into 1 zero-spill pass (**`5.39x–12.92x` faster** than PyTorch eager).
+   * **Polymorphic Multiplexed Speculative Tree (`PMST`) & Full-Model `28`-Layer CUDA Graph (`B = 1..128`)**: Multiplexes `PLD` and parallel-sibling `Plato-EAGLE (OPD)` Top-K branches into an `M <= 8` prefix-trie verified in 1 2D ancestor-masked pass (`100.59 tok/s` eager, pure neural open-domain **`1.043x -> 1.164x`** up to `1.290x`, `PMST` open-domain **`1.273x`** up to `1.510x`, `1024/1024` lossless). Full 28-layer CUDA Graph removes `59.0%` CPU launch tax (`M=1: 14.83 -> 6.08 ms`, **`257.5 tok/s` with `PMST`**) and maps the exact `B = 1 -> 128` adaptive tree-throttling schedule (`7 -> 5 -> 1 -> 0`, scaling from **`257.5` to `14,064.5 tok/s`** while avoiding fixed-tree `0.65x / 0.32x` Tensor-Core saturation collapse at `B = 64 / 128`).
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -44,7 +47,7 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 9 handwritten Triton 3.6 kernels (BF16 & Native sm_89 tl.float8e4nv FP8 Split-K / Ark)
+    triton_kernels.py      # 10 handwritten Triton 3.6 kernels (BF16, Native sm_89 FP8 Split-K/Ark & Fused 3-Gauge Write)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
@@ -52,6 +55,8 @@ polymorphic-kernel-lab/
     qwen_v03_l20_study.py  # Real Qwen2.5-1.5B-Instruct PTGS pass@16, SIGReg spectral paradox & Plato-Spec boundary runner
     fp8_and_eagle.py       # Exact E4M3FN LUT, Three-Gauge Hadamard/Centering/Tile codecs, 128K L2 & EAGLE byte-cost models
     qwen_v04_l20_study.py  # Real L20 128K Ark-FP8 L2 recapture, Qwen2.5 334x KL FP8 Triad & Polymorphic Plato-EAGLE OPD
+    pmst_and_flashinfer.py # Level-order Prefix-Trie PMST, 2D ancestor mask, lossless tree-walk & Batch Roofline throttling
+    qwen_v05_l20_study.py  # FlashInfer 0.6.11 head-to-head, 10th fused FP8 write kernel, PMST & 28L CUDA-Graph crossover
   results/
     l20-sm89/
       benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
@@ -62,11 +67,14 @@ polymorphic-kernel-lab/
       QWEN25_V03_BOUNDARIES.md # Empirical report on Sharpening Tax, SIGReg paradox & early-exit nonlinear ceiling
       qwen25_v04_l20.json  # Real L20 128K FP8 phase transition, 28-layer FP8 KL/passkey & Plato-EAGLE OPD telemetry
       QWEN25_V04_FP8_EAGLE.md  # First-principles report on 128K Ark-FP8, Three-Gauge FP8 Triad & Polymorphic Speculation
+      qwen25_v05_l20.json  # Real L20 FlashInfer 0.6.11 head-to-head, 10th fused FP8 kernel, PMST & 28L CUDA-Graph telemetry
+      QWEN25_V05_FLASHINFER_PMST.md # Production FlashInfer calibration, PMST prefix-trie & B=1..128 Roofline report
   tests/
     test_polykern.py       # CPU FP64 invariant tests + GPU Triton-vs-FP64 parity & zero-spill tests
     test_plasd.py          # Marchenko-Pastur Ridge Procrustes, chaining, Shared-KV needle & dual-stream tests
     test_spec_and_spectrum.py # SIGReg Cramér-Wold test, full-vs-subspace whitening, self-spec & pass@K tests
     test_fp8_and_eagle.py  # Hadamard involution, E4M3FN cancellation duality, Three-Gauge Triad & sm_89 FP8 kernel parity
+    test_pmst_and_flashinfer.py # Prefix-trie multiplexing, 2D ancestor mask, lossless hedge rescue & 10th fused kernel parity
 ```
 
 ## Quick Start

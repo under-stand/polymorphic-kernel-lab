@@ -1979,3 +1979,194 @@ def triton_ark_per_tile_fp8_selective_fused_decode(
     if return_hw_stats:
         return out_view, hw_stats
     return out_view
+
+
+# ============================================================================
+# 8. Fused Write-Time RoPE + Key-DC Centering + H_128 + Per-Tile FP8 Append
+# ============================================================================
+
+
+@triton.jit
+def _fused_rope_three_gauge_fp8_append_kernel(
+    k_raw_ptr,
+    v_raw_ptr,
+    cos_ptr,
+    sin_ptr,
+    k_mean_ptr,
+    h_ptr,
+    k_fp8_out_ptr,
+    v_fp8_out_ptr,
+    k_tscale_out_ptr,
+    v_tscale_out_ptr,
+    seq_len,
+    stride_kb,
+    stride_kh,
+    stride_kl,
+    stride_vb,
+    stride_vh,
+    stride_vl,
+    stride_cb,
+    stride_cl,
+    stride_mb,
+    stride_mh,
+    stride_ob,
+    stride_oh,
+    stride_ol,
+    stride_tsb,
+    stride_tsh,
+    H_KV: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HALF_D: tl.constexpr,
+):
+    """Fused 1-pass write-time epilogue: Half-Split RoPE + (k - mu_K) + H_128 + Tile-64 E4M3FN."""
+    bkv_id = tl.program_id(0)
+    tile_id = tl.program_id(1)
+
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    start_n = tile_id * BLOCK_N
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < seq_len
+
+    offs_lo = tl.arange(0, HALF_D)
+    offs_hi = HALF_D + tl.arange(0, HALF_D)
+    offs_d = tl.arange(0, BLOCK_D)
+
+    # Load split Hadamard halves H_top [64, 128] and H_bot [64, 128] once into registers
+    h_top = tl.load(h_ptr + offs_lo[:, None] * BLOCK_D + offs_d[None, :])
+    h_bot = tl.load(h_ptr + offs_hi[:, None] * BLOCK_D + offs_d[None, :])
+
+    # --- Step A: Fuse Half-Split RoPE + Softmax-Shift Key DC Centering + Hadamard + FP8 ---
+    k_base = k_raw_ptr + b_id * stride_kb + hkv_id * stride_kh
+    c_base = cos_ptr + b_id * stride_cb
+    s_base = sin_ptr + b_id * stride_cb
+    m_base = k_mean_ptr + b_id * stride_mb + hkv_id * stride_mh
+
+    k_lo = tl.load(k_base + offs_n[:, None] * stride_kl + offs_lo[None, :], mask=valid_n[:, None], other=0.0).to(tl.float32)
+    k_hi = tl.load(k_base + offs_n[:, None] * stride_kl + offs_hi[None, :], mask=valid_n[:, None], other=0.0).to(tl.float32)
+    c_lo = tl.load(c_base + offs_n[:, None] * stride_cl + offs_lo[None, :], mask=valid_n[:, None], other=1.0).to(tl.float32)
+    c_hi = tl.load(c_base + offs_n[:, None] * stride_cl + offs_hi[None, :], mask=valid_n[:, None], other=1.0).to(tl.float32)
+    s_lo = tl.load(s_base + offs_n[:, None] * stride_cl + offs_lo[None, :], mask=valid_n[:, None], other=0.0).to(tl.float32)
+    s_hi = tl.load(s_base + offs_n[:, None] * stride_cl + offs_hi[None, :], mask=valid_n[:, None], other=0.0).to(tl.float32)
+    mu_lo = tl.load(m_base + offs_lo).to(tl.float32)
+    mu_hi = tl.load(m_base + offs_hi).to(tl.float32)
+
+    kc_lo = tl.where(valid_n[:, None], (k_lo * c_lo - k_hi * s_lo) - mu_lo[None, :], 0.0)
+    kc_hi = tl.where(valid_n[:, None], (k_hi * c_hi + k_lo * s_hi) - mu_hi[None, :], 0.0)
+
+    k_rot = tl.dot(kc_lo.to(tl.bfloat16), h_top) + tl.dot(kc_hi.to(tl.bfloat16), h_bot)
+    k_amax = tl.max(tl.max(tl.abs(k_rot), axis=1), axis=0)
+    k_scale = tl.maximum(k_amax / 448.0, 1e-6)
+    k_fp8 = (k_rot / k_scale).to(tl.float8e4nv)
+
+    ko_base = k_fp8_out_ptr + b_id * stride_ob + hkv_id * stride_oh
+    tl.store(
+        ko_base + offs_n[:, None] * stride_ol + offs_d[None, :],
+        k_fp8,
+        mask=valid_n[:, None],
+    )
+    tl.store(
+        k_tscale_out_ptr + b_id * stride_tsb + hkv_id * stride_tsh + tile_id,
+        k_scale.to(tl.float16),
+    )
+
+    # --- Step B: Fuse V Walsh-Hadamard Rotation + Per-Tile FP8 ---
+    v_base = v_raw_ptr + b_id * stride_vb + hkv_id * stride_vh
+    v_lo = tl.load(v_base + offs_n[:, None] * stride_vl + offs_lo[None, :], mask=valid_n[:, None], other=0.0)
+    v_hi = tl.load(v_base + offs_n[:, None] * stride_vl + offs_hi[None, :], mask=valid_n[:, None], other=0.0)
+    v_rot = tl.dot(v_lo.to(tl.bfloat16), h_top) + tl.dot(v_hi.to(tl.bfloat16), h_bot)
+    v_amax = tl.max(tl.max(tl.abs(v_rot), axis=1), axis=0)
+    v_scale = tl.maximum(v_amax / 448.0, 1e-6)
+    v_fp8 = (v_rot / v_scale).to(tl.float8e4nv)
+
+    vo_base = v_fp8_out_ptr + b_id * stride_ob + hkv_id * stride_oh
+    tl.store(
+        vo_base + offs_n[:, None] * stride_ol + offs_d[None, :],
+        v_fp8,
+        mask=valid_n[:, None],
+    )
+    tl.store(
+        v_tscale_out_ptr + b_id * stride_tsb + hkv_id * stride_tsh + tile_id,
+        v_scale.to(tl.float16),
+    )
+
+
+def triton_fused_rope_three_gauge_fp8_kv_append(
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_mean: torch.Tensor,
+    h_mat: torch.Tensor,
+    k_fp8_out: Optional[torch.Tensor] = None,
+    v_fp8_out: Optional[torch.Tensor] = None,
+    k_tscale_out: Optional[torch.Tensor] = None,
+    v_tscale_out: Optional[torch.Tensor] = None,
+    block_n: int = 64,
+    return_hw_stats: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | Tuple[
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, int]
+]:
+    """Single-kernel write-time `RoPE + Key-DC Centering + H_128 + Per-Tile E4M3FN` KV quantizer."""
+    bsz, h_kv, seq_len, dim = k_raw.shape
+    assert dim == 128 and block_n == 64, "Specialized for D=128, BLOCK_N=64 Tensor-Core tiles"
+    num_tiles = (seq_len + block_n - 1) // block_n
+
+    cos_3d = cos.squeeze(1) if cos.ndim == 4 else cos
+    sin_3d = sin.squeeze(1) if sin.ndim == 4 else sin
+    if cos_3d.shape[0] == 1 and bsz > 1:
+        cos_3d = cos_3d.expand(bsz, -1, -1)
+        sin_3d = sin_3d.expand(bsz, -1, -1)
+    mu_3d = k_mean.squeeze(2) if k_mean.ndim == 4 else k_mean
+    if mu_3d.shape[0] == 1 and bsz > 1:
+        mu_3d = mu_3d.expand(bsz, -1, -1)
+
+    if k_fp8_out is None:
+        k_fp8_out = torch.empty((bsz, h_kv, seq_len, dim), device=k_raw.device, dtype=torch.float8_e4m3fn)
+    if v_fp8_out is None:
+        v_fp8_out = torch.empty((bsz, h_kv, seq_len, dim), device=v_raw.device, dtype=torch.float8_e4m3fn)
+    if k_tscale_out is None:
+        k_tscale_out = torch.empty((bsz, h_kv, num_tiles), device=k_raw.device, dtype=torch.float16)
+    if v_tscale_out is None:
+        v_tscale_out = torch.empty((bsz, h_kv, num_tiles), device=v_raw.device, dtype=torch.float16)
+
+    ck = _fused_rope_three_gauge_fp8_append_kernel[(bsz * h_kv, num_tiles)](
+        k_raw,
+        v_raw,
+        cos_3d,
+        sin_3d,
+        mu_3d,
+        h_mat,
+        k_fp8_out,
+        v_fp8_out,
+        k_tscale_out,
+        v_tscale_out,
+        seq_len,
+        k_raw.stride(0),
+        k_raw.stride(1),
+        k_raw.stride(2),
+        v_raw.stride(0),
+        v_raw.stride(1),
+        v_raw.stride(2),
+        cos_3d.stride(0),
+        cos_3d.stride(1),
+        mu_3d.stride(0),
+        mu_3d.stride(1),
+        k_fp8_out.stride(0),
+        k_fp8_out.stride(1),
+        k_fp8_out.stride(2),
+        k_tscale_out.stride(0),
+        k_tscale_out.stride(1),
+        H_KV=h_kv,
+        BLOCK_N=block_n,
+        BLOCK_D=dim,
+        HALF_D=dim // 2,
+        num_warps=4,
+        num_stages=2,
+    )
+    res = (k_fp8_out, v_fp8_out, k_tscale_out, v_tscale_out)
+    if return_hw_stats:
+        return res, _extract_kernel_hw_stats(ck)
+    return res

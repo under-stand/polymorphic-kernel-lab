@@ -29,6 +29,15 @@ from polykern.plasd import (
     fit_orthogonal_procrustes_key,
     select_shared_kv_blocks_np,
 )
+from polykern.pmst_and_flashinfer import (
+    BatchTreeOperatingPoint,
+    SpeculativeDraftTree,
+    build_ancestor_attention_mask_np,
+    build_polymorphic_multiplexed_tree,
+    greedy_tree_walk_verify,
+    recommend_batch_adaptive_tree_budget,
+    reference_fused_rope_three_gauge_fp8_append_np,
+)
 from polykern.spec_and_spectrum import (
     SelfSpecAnalyticalMetrics,
     analyze_self_speculative_speedup,
@@ -63,4 +72,11 @@ __all__ = [
     "select_shared_kv_blocks_np",
     "tile_activation_rate",
     "walsh_hadamard_matrix_np",
+    "BatchTreeOperatingPoint",
+    "SpeculativeDraftTree",
+    "build_ancestor_attention_mask_np",
+    "build_polymorphic_multiplexed_tree",
+    "greedy_tree_walk_verify",
+    "recommend_batch_adaptive_tree_budget",
+    "reference_fused_rope_three_gauge_fp8_append_np",
 ]
