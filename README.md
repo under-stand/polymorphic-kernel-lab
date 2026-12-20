@@ -1,0 +1,56 @@
+# Polymorphic Kernel Lab
+
+First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** investigating two frontier LLM inference questions on real **NVIDIA L20 (`Ada sm_89`, 92 SMs, 96 MiB L2 Cache)** silicon:
+
+1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
+   * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
+   * How much speedup comes from **GQA group-shared Tensor-Core `tl.dot`** (`[16, D] x [D, BLOCK_N]`), **read-time index gather**, **write-time stream compaction + overflow-proof shared log-domain normalizer (`m_* = max(m_exact, 0)`)**, and **crossing the GPU's 96 MiB L2 cache residency cliff**?
+2. **Continual Polymorphic Specialization vs. Static Kernel Schedules (`TKCC / Sinter` Fidelity Study)**:
+   * Unlike CPU-calibrated simulators that omit real GPU compilation, register pressure, L2 cache scrubbing, and CUDA Graphs, `PersistentKernelEngine` hot-loads file-backed `@triton.jit` modules in-process (`< 1 ms` import, `~200 ms` JIT + 4-stage numerical/spill gate) and captures full decode blocks (`RMSNorm + RoPE + Attention + Residual`) into `torch.cuda.CUDAGraph`.
+
+## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
+
+Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` dense KV cache vs. `64.5 MiB` Ark compacted landmarks + `O(D^2)` recurrent linear summary; `160 MiB` L2 scrub buffer `> 96 MiB` L2 cache):
+
+| GPU Kernel Path (`L = 65,536`) | Cold L2-Scrubbed (`µs`) | Warm CUDA Graph (`µs`) | `sm_89` Regs / Spills | Max Abs Err vs FP32 | Key Hardware Diagnosis |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `pytorch_eager_materialized` | `1418.24` | `1387.61` | — | `1.81e-4` | Materializes `[B, H_q, L]` logits/probs in GDDR6 |
+| `triton_naive_per_head_v0` | `1347.58` | `1289.57` | `72 / 0` | `6.09e-5` | Reads shared KV `8x` (`4 GiB` logical traffic) |
+| `triton_gqa_flash_decode` | `835.58` | `728.37` | `86 / 0` | `8.14e-5` | Reads `512 MiB` once (`642.5 GB/s` = `74.4%` pin peak) |
+| `triton_gqa_query_divergent_sparse_trap_12p5` | `616.45` (`1.36x`) | `507.23` (`1.44x`) | `154 / 0` | finite | **GQA Union Trap**: `87.5%` per-head sparsity still fetches **`65.7%`** KV rows + `154` regs! |
+| `triton_sparse_trap_12p5` (KV-shared mask) | `212.99` (`3.92x`) | `152.81` (`4.77x`) | `128 / 0` | finite | **Tile MMA Trap**: `100%` of `64`-token tiles stay active (`128` regs, `4.26x` slower than Ark CG) |
+| `triton_ark_paged_gather_12p5` | `157.70` (`5.30x`) | `46.52` (`15.66x`) | `94 / 0` | `9.0e-7` | Read-time index gather + fused `O(D^2)` linear summary |
+| **`triton_ark_compacted_12p5` (Write-Time)** | **`138.24` (`6.04x`)** | **`35.85` (`20.32x`)** | **`86 / 0`** | **`9.0e-7`** | **`64.5 MiB < 96 MiB` L2 residency phase transition (`3,883 GB/s` dense-equiv!)** |
+
+## Polymorphic Traffic-Regime Crossover (`PersistentKernelEngine`)
+
+| Traffic Regime | Warm Eager (`µs`) | Launch Tax Removed by CUDA Graph | Optimal Schedule | Suboptimal Valid Schedule (`b64_sk2_w4` vs `b64_sk32_w4`) |
+| --- | ---: | ---: | --- | --- |
+| **Short Interactive Burst (`B=1, L=1024`)** | `173.99` | `-146.94 µs` (`84.5%` was launch tax!) | **`b64_sk2_w4` (`25.91 µs`, `6.72x`)** | `b64_sk32_w4` degrades to `32.51 µs` (`+25.5%` Split-K reduction overhead) |
+| **64K Agentic Decode (`B=4, L=65536`)** | `174.45` | `-117.10 µs` (`67.1%` launch tax) | **`b64_sk8_w4` (`57.34 µs`, `3.04x`)** | `b64_sk2_w4` degrades to `108.26 µs` (`1.89x` slower — leaves 60/92 SMs idle!) |
+
+## Repository Structure
+
+```text
+polymorphic-kernel-lab/
+  polykern/
+    math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
+    triton_kernels.py      # 6 handwritten Triton 3.6 kernels (Naive, GQA Flash, 2 Sparse Traps, 2 Ark Fused)
+    persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
+  results/
+    l20-sm89/
+      benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
+      EXPERIMENT.md        # First-principles hardware analysis of the L20 measurements
+  tests/
+    test_polykern.py       # CPU FP64 invariant tests + GPU Triton-vs-FP64 parity & zero-spill tests
+```
+
+## Quick Start
+
+```bash
+# Run mathematical & roofline invariant unit tests (works on any CPU or GPU host)
+python3 -m unittest discover -s tests -v
+
+# On an NVIDIA GPU host with PyTorch + Triton >= 3.0:
+python3 -m polykern.persistent_harness --output results/l20-sm89/benchmark_l20.json
+```
