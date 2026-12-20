@@ -1,0 +1,753 @@
+{
+  "experiment": "Qwen2.5-1.5B-Instruct + NVIDIA L20 (sm_89) PLASD Study",
+  "elapsed_sec": 93.7,
+  "model": {
+    "name": "Qwen2.5-1.5B-Instruct",
+    "num_layers": 28,
+    "num_q_heads": 12,
+    "num_kv_heads": 2,
+    "gqa_ratio": 6,
+    "head_dim": 128,
+    "hidden_size": 1536,
+    "runner_vs_hf_max_logit_diff": 0.34375,
+    "runner_top1_exact_match": true
+  },
+  "exp1_platos_key_geometry": {
+    "mean_2layer_lookahead_qproj_cos": {
+      "raw_unaligned": 0.9349,
+      "plato_unreg_full1536": 0.9254,
+      "plato_rank256": 0.9415,
+      "plato_ridge_full1536": 0.9523
+    },
+    "chaining_8_14_20": {
+      "raw_8_to_20_cos": 0.6773,
+      "direct_8_to_20_cos": 0.7187,
+      "chained_8_14_20_cos": 0.7192,
+      "chaining_retention_ratio": 1.0007
+    },
+    "cross_depth_factual_transplant_l6_to_l18": {
+      "recipient_prompt": "Fact: The capital city of Germany is",
+      "baseline_prediction": "Berlin",
+      "total_pairs": 10,
+      "same_layer_l18_oracle_hits": 10,
+      "raw_unaligned_l6_to_l18_hits": 10,
+      "plato_unreg_l6_to_l18_hits": 2,
+      "plato_ridge_l6_to_l18_hits": 10,
+      "cases": [
+        {
+          "donor_country": "France",
+          "expected_capital": "Paris",
+          "same_layer_l18_pred": "Paris",
+          "raw_cross_l6_to_l18_pred": "Paris",
+          "plato_unreg_l6_to_l18_pred": "Paris",
+          "plato_ridge_l6_to_l18_pred": "Paris",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Japan",
+          "expected_capital": "Tokyo",
+          "same_layer_l18_pred": "Tokyo",
+          "raw_cross_l6_to_l18_pred": "Tokyo",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Tokyo",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Italy",
+          "expected_capital": "Rome",
+          "same_layer_l18_pred": "Rome",
+          "raw_cross_l6_to_l18_pred": "Rome",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Rome",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Spain",
+          "expected_capital": "Madrid",
+          "same_layer_l18_pred": "Madrid",
+          "raw_cross_l6_to_l18_pred": "Madrid",
+          "plato_unreg_l6_to_l18_pred": "Madrid",
+          "plato_ridge_l6_to_l18_pred": "Madrid",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "China",
+          "expected_capital": "Beijing",
+          "same_layer_l18_pred": "Beijing",
+          "raw_cross_l6_to_l18_pred": "Beijing",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Beijing",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Egypt",
+          "expected_capital": "Cairo",
+          "same_layer_l18_pred": "Cairo",
+          "raw_cross_l6_to_l18_pred": "Cairo",
+          "plato_unreg_l6_to_l18_pred": "Ottawa",
+          "plato_ridge_l6_to_l18_pred": "Cairo",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Russia",
+          "expected_capital": "Moscow",
+          "same_layer_l18_pred": "Moscow",
+          "raw_cross_l6_to_l18_pred": "Moscow",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Moscow",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Thailand",
+          "expected_capital": "Bangkok",
+          "same_layer_l18_pred": "Bangkok",
+          "raw_cross_l6_to_l18_pred": "Bangkok",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Bangkok",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "England",
+          "expected_capital": "London",
+          "same_layer_l18_pred": "London",
+          "raw_cross_l6_to_l18_pred": "London",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "London",
+          "plato_ridge_hit": true
+        },
+        {
+          "donor_country": "Greece",
+          "expected_capital": "Athens",
+          "same_layer_l18_pred": "Athens",
+          "raw_cross_l6_to_l18_pred": "Athens",
+          "plato_unreg_l6_to_l18_pred": "Washington",
+          "plato_ridge_l6_to_l18_pred": "Athens",
+          "plato_ridge_hit": true
+        }
+      ]
+    },
+    "per_layer_curve": [
+      {
+        "src_layer": 0,
+        "dst_layer": 2,
+        "scale": 29.1234,
+        "raw_hidden_cos": 0.0418,
+        "plato_unreg_hidden_cos": 0.3797,
+        "plato_r256_hidden_cos": 0.4789,
+        "plato_ridge_hidden_cos": 0.4058,
+        "raw_qproj_cos": 0.6635,
+        "plato_unreg_qproj_cos": 0.8325,
+        "plato_r256_qproj_cos": 0.8808,
+        "plato_ridge_qproj_cos": 0.8402
+      },
+      {
+        "src_layer": 1,
+        "dst_layer": 3,
+        "scale": 3.346,
+        "raw_hidden_cos": 0.7714,
+        "plato_unreg_hidden_cos": 0.4445,
+        "plato_r256_hidden_cos": 0.4989,
+        "plato_ridge_hidden_cos": 0.6878,
+        "raw_qproj_cos": 0.9242,
+        "plato_unreg_qproj_cos": 0.8318,
+        "plato_r256_qproj_cos": 0.8654,
+        "plato_ridge_qproj_cos": 0.8756
+      },
+      {
+        "src_layer": 2,
+        "dst_layer": 4,
+        "scale": 2.1186,
+        "raw_hidden_cos": 0.8029,
+        "plato_unreg_hidden_cos": 0.5561,
+        "plato_r256_hidden_cos": 0.6608,
+        "plato_ridge_hidden_cos": 0.8152,
+        "raw_qproj_cos": 0.9418,
+        "plato_unreg_qproj_cos": 0.9018,
+        "plato_r256_qproj_cos": 0.928,
+        "plato_ridge_qproj_cos": 0.95
+      },
+      {
+        "src_layer": 3,
+        "dst_layer": 5,
+        "scale": 1.0304,
+        "raw_hidden_cos": 0.8341,
+        "plato_unreg_hidden_cos": 0.6372,
+        "plato_r256_hidden_cos": 0.7098,
+        "plato_ridge_hidden_cos": 0.8608,
+        "raw_qproj_cos": 0.9727,
+        "plato_unreg_qproj_cos": 0.9569,
+        "plato_r256_qproj_cos": 0.9594,
+        "plato_ridge_qproj_cos": 0.9786
+      },
+      {
+        "src_layer": 4,
+        "dst_layer": 6,
+        "scale": 1.0239,
+        "raw_hidden_cos": 0.8612,
+        "plato_unreg_hidden_cos": 0.6953,
+        "plato_r256_hidden_cos": 0.7689,
+        "plato_ridge_hidden_cos": 0.8921,
+        "raw_qproj_cos": 0.9735,
+        "plato_unreg_qproj_cos": 0.9544,
+        "plato_r256_qproj_cos": 0.9585,
+        "plato_ridge_qproj_cos": 0.983
+      },
+      {
+        "src_layer": 5,
+        "dst_layer": 7,
+        "scale": 1.0126,
+        "raw_hidden_cos": 0.8502,
+        "plato_unreg_hidden_cos": 0.7139,
+        "plato_r256_hidden_cos": 0.7979,
+        "plato_ridge_hidden_cos": 0.8882,
+        "raw_qproj_cos": 0.9509,
+        "plato_unreg_qproj_cos": 0.9248,
+        "plato_r256_qproj_cos": 0.9505,
+        "plato_ridge_qproj_cos": 0.9639
+      },
+      {
+        "src_layer": 6,
+        "dst_layer": 8,
+        "scale": 0.9995,
+        "raw_hidden_cos": 0.8494,
+        "plato_unreg_hidden_cos": 0.7472,
+        "plato_r256_hidden_cos": 0.8132,
+        "plato_ridge_hidden_cos": 0.8855,
+        "raw_qproj_cos": 0.9358,
+        "plato_unreg_qproj_cos": 0.9252,
+        "plato_r256_qproj_cos": 0.9394,
+        "plato_ridge_qproj_cos": 0.9558
+      },
+      {
+        "src_layer": 7,
+        "dst_layer": 9,
+        "scale": 0.9995,
+        "raw_hidden_cos": 0.8724,
+        "plato_unreg_hidden_cos": 0.7704,
+        "plato_r256_hidden_cos": 0.8275,
+        "plato_ridge_hidden_cos": 0.8988,
+        "raw_qproj_cos": 0.9589,
+        "plato_unreg_qproj_cos": 0.9418,
+        "plato_r256_qproj_cos": 0.9577,
+        "plato_ridge_qproj_cos": 0.9693
+      },
+      {
+        "src_layer": 8,
+        "dst_layer": 10,
+        "scale": 0.9996,
+        "raw_hidden_cos": 0.8687,
+        "plato_unreg_hidden_cos": 0.7759,
+        "plato_r256_hidden_cos": 0.8228,
+        "plato_ridge_hidden_cos": 0.9002,
+        "raw_qproj_cos": 0.9259,
+        "plato_unreg_qproj_cos": 0.9134,
+        "plato_r256_qproj_cos": 0.9381,
+        "plato_ridge_qproj_cos": 0.9453
+      },
+      {
+        "src_layer": 9,
+        "dst_layer": 11,
+        "scale": 0.9996,
+        "raw_hidden_cos": 0.885,
+        "plato_unreg_hidden_cos": 0.8115,
+        "plato_r256_hidden_cos": 0.8493,
+        "plato_ridge_hidden_cos": 0.9203,
+        "raw_qproj_cos": 0.9486,
+        "plato_unreg_qproj_cos": 0.9329,
+        "plato_r256_qproj_cos": 0.9554,
+        "plato_ridge_qproj_cos": 0.9631
+      },
+      {
+        "src_layer": 10,
+        "dst_layer": 12,
+        "scale": 0.9995,
+        "raw_hidden_cos": 0.8873,
+        "plato_unreg_hidden_cos": 0.8354,
+        "plato_r256_hidden_cos": 0.8696,
+        "plato_ridge_hidden_cos": 0.9278,
+        "raw_qproj_cos": 0.9292,
+        "plato_unreg_qproj_cos": 0.9152,
+        "plato_r256_qproj_cos": 0.9435,
+        "plato_ridge_qproj_cos": 0.952
+      },
+      {
+        "src_layer": 11,
+        "dst_layer": 13,
+        "scale": 0.9995,
+        "raw_hidden_cos": 0.8725,
+        "plato_unreg_hidden_cos": 0.8608,
+        "plato_r256_hidden_cos": 0.8855,
+        "plato_ridge_hidden_cos": 0.9366,
+        "raw_qproj_cos": 0.963,
+        "plato_unreg_qproj_cos": 0.9584,
+        "plato_r256_qproj_cos": 0.974,
+        "plato_ridge_qproj_cos": 0.9762
+      },
+      {
+        "src_layer": 12,
+        "dst_layer": 14,
+        "scale": 0.9997,
+        "raw_hidden_cos": 0.9028,
+        "plato_unreg_hidden_cos": 0.863,
+        "plato_r256_hidden_cos": 0.8808,
+        "plato_ridge_hidden_cos": 0.9403,
+        "raw_qproj_cos": 0.9422,
+        "plato_unreg_qproj_cos": 0.9267,
+        "plato_r256_qproj_cos": 0.945,
+        "plato_ridge_qproj_cos": 0.9598
+      },
+      {
+        "src_layer": 13,
+        "dst_layer": 15,
+        "scale": 0.9998,
+        "raw_hidden_cos": 0.9,
+        "plato_unreg_hidden_cos": 0.8549,
+        "plato_r256_hidden_cos": 0.8725,
+        "plato_ridge_hidden_cos": 0.934,
+        "raw_qproj_cos": 0.9369,
+        "plato_unreg_qproj_cos": 0.9232,
+        "plato_r256_qproj_cos": 0.9386,
+        "plato_ridge_qproj_cos": 0.953
+      },
+      {
+        "src_layer": 14,
+        "dst_layer": 16,
+        "scale": 0.9996,
+        "raw_hidden_cos": 0.9026,
+        "plato_unreg_hidden_cos": 0.8593,
+        "plato_r256_hidden_cos": 0.8824,
+        "plato_ridge_hidden_cos": 0.9355,
+        "raw_qproj_cos": 0.8834,
+        "plato_unreg_qproj_cos": 0.8635,
+        "plato_r256_qproj_cos": 0.9137,
+        "plato_ridge_qproj_cos": 0.9211
+      },
+      {
+        "src_layer": 15,
+        "dst_layer": 17,
+        "scale": 0.9996,
+        "raw_hidden_cos": 0.9138,
+        "plato_unreg_hidden_cos": 0.8847,
+        "plato_r256_hidden_cos": 0.9005,
+        "plato_ridge_hidden_cos": 0.9497,
+        "raw_qproj_cos": 0.9276,
+        "plato_unreg_qproj_cos": 0.9247,
+        "plato_r256_qproj_cos": 0.9522,
+        "plato_ridge_qproj_cos": 0.956
+      },
+      {
+        "src_layer": 16,
+        "dst_layer": 18,
+        "scale": 0.9997,
+        "raw_hidden_cos": 0.9054,
+        "plato_unreg_hidden_cos": 0.8992,
+        "plato_r256_hidden_cos": 0.9096,
+        "plato_ridge_hidden_cos": 0.9541,
+        "raw_qproj_cos": 0.9541,
+        "plato_unreg_qproj_cos": 0.9566,
+        "plato_r256_qproj_cos": 0.9712,
+        "plato_ridge_qproj_cos": 0.9775
+      },
+      {
+        "src_layer": 17,
+        "dst_layer": 19,
+        "scale": 0.9997,
+        "raw_hidden_cos": 0.8994,
+        "plato_unreg_hidden_cos": 0.8971,
+        "plato_r256_hidden_cos": 0.9043,
+        "plato_ridge_hidden_cos": 0.9489,
+        "raw_qproj_cos": 0.9413,
+        "plato_unreg_qproj_cos": 0.9497,
+        "plato_r256_qproj_cos": 0.9627,
+        "plato_ridge_qproj_cos": 0.9687
+      },
+      {
+        "src_layer": 18,
+        "dst_layer": 20,
+        "scale": 1.0008,
+        "raw_hidden_cos": 0.8322,
+        "plato_unreg_hidden_cos": 0.8405,
+        "plato_r256_hidden_cos": 0.8452,
+        "plato_ridge_hidden_cos": 0.9045,
+        "raw_qproj_cos": 0.9094,
+        "plato_unreg_qproj_cos": 0.9075,
+        "plato_r256_qproj_cos": 0.9336,
+        "plato_ridge_qproj_cos": 0.9445
+      },
+      {
+        "src_layer": 19,
+        "dst_layer": 21,
+        "scale": 1.0007,
+        "raw_hidden_cos": 0.8615,
+        "plato_unreg_hidden_cos": 0.839,
+        "plato_r256_hidden_cos": 0.8451,
+        "plato_ridge_hidden_cos": 0.9028,
+        "raw_qproj_cos": 0.9302,
+        "plato_unreg_qproj_cos": 0.9238,
+        "plato_r256_qproj_cos": 0.937,
+        "plato_ridge_qproj_cos": 0.9544
+      },
+      {
+        "src_layer": 20,
+        "dst_layer": 22,
+        "scale": 1.0007,
+        "raw_hidden_cos": 0.8822,
+        "plato_unreg_hidden_cos": 0.8843,
+        "plato_r256_hidden_cos": 0.8824,
+        "plato_ridge_hidden_cos": 0.9412,
+        "raw_qproj_cos": 0.9636,
+        "plato_unreg_qproj_cos": 0.9629,
+        "plato_r256_qproj_cos": 0.9669,
+        "plato_ridge_qproj_cos": 0.9807
+      },
+      {
+        "src_layer": 21,
+        "dst_layer": 23,
+        "scale": 1.0011,
+        "raw_hidden_cos": 0.8897,
+        "plato_unreg_hidden_cos": 0.894,
+        "plato_r256_hidden_cos": 0.8914,
+        "plato_ridge_hidden_cos": 0.9453,
+        "raw_qproj_cos": 0.9604,
+        "plato_unreg_qproj_cos": 0.9633,
+        "plato_r256_qproj_cos": 0.9636,
+        "plato_ridge_qproj_cos": 0.9794
+      },
+      {
+        "src_layer": 22,
+        "dst_layer": 24,
+        "scale": 1.0012,
+        "raw_hidden_cos": 0.8877,
+        "plato_unreg_hidden_cos": 0.8981,
+        "plato_r256_hidden_cos": 0.8913,
+        "plato_ridge_hidden_cos": 0.9451,
+        "raw_qproj_cos": 0.9572,
+        "plato_unreg_qproj_cos": 0.9673,
+        "plato_r256_qproj_cos": 0.967,
+        "plato_ridge_qproj_cos": 0.9819
+      },
+      {
+        "src_layer": 23,
+        "dst_layer": 25,
+        "scale": 0.9975,
+        "raw_hidden_cos": 0.9117,
+        "plato_unreg_hidden_cos": 0.9217,
+        "plato_r256_hidden_cos": 0.9143,
+        "plato_ridge_hidden_cos": 0.9616,
+        "raw_qproj_cos": 0.9651,
+        "plato_unreg_qproj_cos": 0.9732,
+        "plato_r256_qproj_cos": 0.9691,
+        "plato_ridge_qproj_cos": 0.9859
+      },
+      {
+        "src_layer": 24,
+        "dst_layer": 26,
+        "scale": 0.9969,
+        "raw_hidden_cos": 0.9422,
+        "plato_unreg_hidden_cos": 0.9308,
+        "plato_r256_hidden_cos": 0.9235,
+        "plato_ridge_hidden_cos": 0.9742,
+        "raw_qproj_cos": 0.9803,
+        "plato_unreg_qproj_cos": 0.9822,
+        "plato_r256_qproj_cos": 0.9682,
+        "plato_ridge_qproj_cos": 0.994
+      },
+      {
+        "src_layer": 25,
+        "dst_layer": 27,
+        "scale": 0.0702,
+        "raw_hidden_cos": 0.945,
+        "plato_unreg_hidden_cos": 0.8622,
+        "plato_r256_hidden_cos": 0.8591,
+        "plato_ridge_hidden_cos": 0.8653,
+        "raw_qproj_cos": 0.9675,
+        "plato_unreg_qproj_cos": 0.846,
+        "plato_r256_qproj_cos": 0.8405,
+        "plato_ridge_qproj_cos": 0.849
+      }
+    ]
+  },
+  "exp2_8k_passkey_and_perplexity": {
+    "context_tokens": 8192,
+    "active_kv_budget_ratio": 0.125,
+    "block_size": 64,
+    "top_blocks": 16,
+    "passkey_summary": {
+      "full_dense": {
+        "hits": 5,
+        "total": 5,
+        "accuracy": 1.0,
+        "mean_oracle_block_overlap": null,
+        "details": [
+          {
+            "vault": "Alpha",
+            "depth": 0.1,
+            "expected": "739184",
+            "generated": "739184. Remember",
+            "hit": true
+          },
+          {
+            "vault": "Bravo",
+            "depth": 0.3,
+            "expected": "482915",
+            "generated": "482915. Question",
+            "hit": true
+          },
+          {
+            "vault": "Charlie",
+            "depth": 0.5,
+            "expected": "916427",
+            "generated": "916427. Question",
+            "hit": true
+          },
+          {
+            "vault": "Delta",
+            "depth": 0.7,
+            "expected": "358209",
+            "generated": "358209. Question",
+            "hit": true
+          },
+          {
+            "vault": "Echo",
+            "depth": 0.9,
+            "expected": "624731",
+            "generated": "624731. Question",
+            "hit": true
+          }
+        ]
+      },
+      "streaming_sink_window": {
+        "hits": 1,
+        "total": 5,
+        "accuracy": 0.2,
+        "mean_oracle_block_overlap": null,
+        "details": [
+          {
+            "vault": "Alpha",
+            "depth": 0.1,
+            "expected": "739184",
+            "generated": "123456. Question",
+            "hit": false
+          },
+          {
+            "vault": "Bravo",
+            "depth": 0.3,
+            "expected": "482915",
+            "generated": "624731. Question",
+            "hit": false
+          },
+          {
+            "vault": "Charlie",
+            "depth": 0.5,
+            "expected": "916427",
+            "generated": "624731. Question",
+            "hit": false
+          },
+          {
+            "vault": "Delta",
+            "depth": 0.7,
+            "expected": "358209",
+            "generated": "624731. Question",
+            "hit": false
+          },
+          {
+            "vault": "Echo",
+            "depth": 0.9,
+            "expected": "624731",
+            "generated": "624731. Question",
+            "hit": true
+          }
+        ]
+      },
+      "naive_unaligned_la2": {
+        "hits": 5,
+        "total": 5,
+        "accuracy": 1.0,
+        "mean_oracle_block_overlap": 0.7937,
+        "details": [
+          {
+            "vault": "Alpha",
+            "depth": 0.1,
+            "expected": "739184",
+            "generated": "739184. Remember",
+            "hit": true
+          },
+          {
+            "vault": "Bravo",
+            "depth": 0.3,
+            "expected": "482915",
+            "generated": "482915. Question",
+            "hit": true
+          },
+          {
+            "vault": "Charlie",
+            "depth": 0.5,
+            "expected": "916427",
+            "generated": "916427. Question",
+            "hit": true
+          },
+          {
+            "vault": "Delta",
+            "depth": 0.7,
+            "expected": "358209",
+            "generated": "358209. Question",
+            "hit": true
+          },
+          {
+            "vault": "Echo",
+            "depth": 0.9,
+            "expected": "624731",
+            "generated": "624731. Question",
+            "hit": true
+          }
+        ]
+      },
+      "plasd_procrustes_la2": {
+        "hits": 5,
+        "total": 5,
+        "accuracy": 1.0,
+        "mean_oracle_block_overlap": 0.7884,
+        "details": [
+          {
+            "vault": "Alpha",
+            "depth": 0.1,
+            "expected": "739184",
+            "generated": "739184. Remember",
+            "hit": true
+          },
+          {
+            "vault": "Bravo",
+            "depth": 0.3,
+            "expected": "482915",
+            "generated": "482915. Question",
+            "hit": true
+          },
+          {
+            "vault": "Charlie",
+            "depth": 0.5,
+            "expected": "916427",
+            "generated": "916427. Question",
+            "hit": true
+          },
+          {
+            "vault": "Delta",
+            "depth": 0.7,
+            "expected": "358209",
+            "generated": "358209. Question",
+            "hit": true
+          },
+          {
+            "vault": "Echo",
+            "depth": 0.9,
+            "expected": "624731",
+            "generated": "624731. Question",
+            "hit": true
+          }
+        ]
+      },
+      "msa2_oracle_same_layer": {
+        "hits": 5,
+        "total": 5,
+        "accuracy": 1.0,
+        "mean_oracle_block_overlap": null,
+        "details": [
+          {
+            "vault": "Alpha",
+            "depth": 0.1,
+            "expected": "739184",
+            "generated": "739184. Remember",
+            "hit": true
+          },
+          {
+            "vault": "Bravo",
+            "depth": 0.3,
+            "expected": "482915",
+            "generated": "482915. Question",
+            "hit": true
+          },
+          {
+            "vault": "Charlie",
+            "depth": 0.5,
+            "expected": "916427",
+            "generated": "916427. Question",
+            "hit": true
+          },
+          {
+            "vault": "Delta",
+            "depth": 0.7,
+            "expected": "358209",
+            "generated": "358209. Question",
+            "hit": true
+          },
+          {
+            "vault": "Echo",
+            "depth": 0.9,
+            "expected": "624731",
+            "generated": "624731. Question",
+            "hit": true
+          }
+        ]
+      }
+    },
+    "perplexity_8k": {
+      "full_dense": {
+        "perplexity": 76.2173,
+        "mean_logit_kl_vs_dense": 0.0
+      },
+      "streaming_sink_window": {
+        "perplexity": 76.9282,
+        "mean_logit_kl_vs_dense": 0.08069
+      },
+      "naive_unaligned_la2": {
+        "perplexity": 71.5344,
+        "mean_logit_kl_vs_dense": 0.02764
+      },
+      "plasd_procrustes_la2": {
+        "perplexity": 72.239,
+        "mean_logit_kl_vs_dense": 0.02845
+      },
+      "msa2_oracle_same_layer": {
+        "perplexity": 73.322,
+        "mean_logit_kl_vs_dense": 0.01671
+      }
+    }
+  },
+  "exp3_dual_stream_pcie_async_overlap": [
+    {
+      "batch_size": 1,
+      "seq_len": 32768,
+      "active_compacted_tokens": 4096,
+      "total_28layer_h2d_mib": 112.0,
+      "gpu_resident_compute_ms": 18.275,
+      "sync_pcie_offload_ms": 23.988,
+      "plasd_2layer_async_ms": 21.829,
+      "pcie_dma_stall_hidden_pct": 37.8,
+      "speedup_vs_sync_offload": 1.099,
+      "effective_pcie_h2d_gbs": 20.56
+    },
+    {
+      "batch_size": 1,
+      "seq_len": 65536,
+      "active_compacted_tokens": 8192,
+      "total_28layer_h2d_mib": 224.0,
+      "gpu_resident_compute_ms": 18.241,
+      "sync_pcie_offload_ms": 28.222,
+      "plasd_2layer_async_ms": 21.715,
+      "pcie_dma_stall_hidden_pct": 65.19,
+      "speedup_vs_sync_offload": 1.3,
+      "effective_pcie_h2d_gbs": 23.53
+    },
+    {
+      "batch_size": 2,
+      "seq_len": 65536,
+      "active_compacted_tokens": 8192,
+      "total_28layer_h2d_mib": 448.0,
+      "gpu_resident_compute_ms": 19.089,
+      "sync_pcie_offload_ms": 38.401,
+      "plasd_2layer_async_ms": 22.669,
+      "pcie_dma_stall_hidden_pct": 81.46,
+      "speedup_vs_sync_offload": 1.694,
+      "effective_pcie_h2d_gbs": 24.33
+    }
+  ]
+}

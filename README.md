@@ -7,6 +7,9 @@ First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot
    * How much speedup comes from **GQA group-shared Tensor-Core `tl.dot`** (`[16, D] x [D, BLOCK_N]`), **read-time index gather**, **write-time stream compaction + overflow-proof shared log-domain normalizer (`m_* = max(m_exact, 0)`)**, and **crossing the GPU's 96 MiB L2 cache residency cliff**?
 2. **Continual Polymorphic Specialization vs. Static Kernel Schedules (`TKCC / Sinter` Fidelity Study)**:
    * Unlike CPU-calibrated simulators that omit real GPU compilation, register pressure, L2 cache scrubbing, and CUDA Graphs, `PersistentKernelEngine` hot-loads file-backed `@triton.jit` modules in-process (`< 1 ms` import, `~200 ms` JIT + 4-stage numerical/spill gate) and captures full decode blocks (`RMSNorm + RoPE + Attention + Residual`) into `torch.cuda.CUDAGraph`.
+3. **Procrustes-Lookahead Async Sparse Decode (`PLASD`) on Real `Qwen2.5-1.5B-Instruct` Weights ([`QWEN25_PLASD.md`](results/l20-sm89/QWEN25_PLASD.md))**:
+   * Unites **`Plato's Key`** (Orthogonal Procrustes subspace alignment), **`MiniMax Sparse Attention 2`** (Shared-KV block-max routing + 2-layer lookahead), and **`Async Attention / BraidKV`** (dual-stream Pinned-Host PCIe Gen4 DMA overlap):
+   * Discovers and resolves the **Marchenko-Pastur `N < d` nullspace scrambling collapse** via **Identity-Gauge Ridge Orthogonal Procrustes** (`L6 -> L18` factual entity transplant jumps **`2/10 -> 10/10`**, 2-layer query cosine reaches **`0.9523`**), achieves **`5/5 (100%)` zero-training 8K multi-depth passkey recall** at `12.5%` KV via Triton 3.6 (`StreamingLLM` gets `1/5`), and **hides `81.46%` of PCIe Gen4 H2D offload latency** (`38.40 -> 22.67 ms`, **`1.694x` speedup**, `3.50 GiB -> 48 MiB` GPU KV VRAM).
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -37,12 +40,17 @@ polymorphic-kernel-lab/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
     triton_kernels.py      # 6 handwritten Triton 3.6 kernels (Naive, GQA Flash, 2 Sparse Traps, 2 Ark Fused)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
+    plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
+    qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
   results/
     l20-sm89/
       benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
       EXPERIMENT.md        # First-principles hardware analysis of the L20 measurements
+      qwen25_plasd_l20.json # Real Qwen2.5-1.5B-Instruct 28-layer Procrustes, 8K passkey & PCIe DMA telemetry
+      QWEN25_PLASD.md      # Mathematical & systems report for the Qwen2.5-1.5B PLASD study
   tests/
     test_polykern.py       # CPU FP64 invariant tests + GPU Triton-vs-FP64 parity & zero-spill tests
+    test_plasd.py          # Marchenko-Pastur Ridge Procrustes, chaining, Shared-KV needle & dual-stream tests
 ```
 
 ## Quick Start
