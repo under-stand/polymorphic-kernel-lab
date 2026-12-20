@@ -1126,3 +1126,856 @@ def triton_ark_selective_fused_decode(
     if return_hw_stats:
         return out_view, hw_stats
     return out_view
+
+# ---------------------------------------------------------------------------
+# 6. Native Ada sm_89 FP8 (tl.float8e4nv) + Fused Walsh-Hadamard Gauge Kernels (v0.4)
+# ---------------------------------------------------------------------------
+def build_hadamard_matrix_torch(
+    dim: int = 128,
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Build normalized Sylvester Walsh-Hadamard matrix H_D on GPU (H_D^T = H_D, H_D^2 = I)."""
+    if dim <= 0 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"Hadamard dim must be power of 2, got {dim}")
+    h = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+    while h.shape[0] < dim:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return (h / math.sqrt(dim)).to(dtype).contiguous()
+
+
+def quantize_kv_hadamard_fp8_torch(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h_mat: Optional[torch.Tensor] = None,
+    use_hadamard: bool = True,
+    eps: float = 1e-8,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Write-time KV Hadamard rotation + per-(B, H_kv) symmetric FLOAT8E4M3FN quantization.
+
+    Returns `(k_fp8, v_fp8, k_scale, v_scale)` where `k_fp8, v_fp8` have dtype
+    `torch.float8_e4m3fn` (1 byte/element) and `k_scale, v_scale` have shape `[B, H_kv]`.
+    """
+    if use_hadamard:
+        if h_mat is None:
+            h_mat = build_hadamard_matrix_torch(k.shape[-1], device=k.device, dtype=k.dtype)
+        k_work = torch.matmul(k, h_mat).float()
+        v_work = torch.matmul(v, h_mat).float()
+    else:
+        k_work = k.float()
+        v_work = v.float()
+
+    k_amax = k_work.abs().amax(dim=(-2, -1))  # [B, H_kv]
+    v_amax = v_work.abs().amax(dim=(-2, -1))  # [B, H_kv]
+    k_scale = torch.clamp(k_amax / 448.0, min=eps).contiguous()
+    v_scale = torch.clamp(v_amax / 448.0, min=eps).contiguous()
+
+    k_fp8 = torch.clamp(k_work / k_scale[:, :, None, None], -448.0, 448.0).to(
+        torch.float8_e4m3fn
+    ).contiguous()
+    v_fp8 = torch.clamp(v_work / v_scale[:, :, None, None], -448.0, 448.0).to(
+        torch.float8_e4m3fn
+    ).contiguous()
+    return k_fp8, v_fp8, k_scale, v_scale
+
+
+@triton.jit
+def _gqa_fp8_tensorcore_stage1_kernel(
+    q_ptr,
+    h_ptr,
+    k_fp8_ptr,
+    v_fp8_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    seq_len,
+    sm_scale,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_kh,
+    stride_kl,
+    stride_vb,
+    stride_vh,
+    stride_vl,
+    stride_mp_bh,
+    stride_op_bh,
+    stride_op_s,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    PAD_G: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_HADAMARD: tl.constexpr,
+):
+    """Fused Hadamard query gauge + dynamic FP8 query quant + native sm_89 FP8 MMA Split-K."""
+    bkv_id = tl.program_id(0)
+    split_id = tl.program_id(1)
+
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_g = tl.arange(0, PAD_G)
+    valid_g = offs_g < GQA_GROUP
+    offs_d = tl.arange(0, BLOCK_D)
+    hq_ids = hkv_id * GQA_GROUP + offs_g
+
+    # Prologue: load G query heads once, apply Hadamard gauge on Tensor Cores, quantize to e4m3nv
+    q_ptrs = q_ptr + b_id * stride_qb + hq_ids[:, None] * stride_qh + offs_d[None, :]
+    q_raw = tl.load(q_ptrs, mask=valid_g[:, None], other=0.0)
+    if USE_HADAMARD:
+        h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+        q_work = tl.dot(q_raw, h_mat)
+    else:
+        q_work = q_raw.to(tl.float32)
+
+    q_amax = tl.max(tl.abs(q_work), axis=1)
+    q_scale = tl.maximum(q_amax / 448.0, 1e-8)
+    q_fp8 = (q_work / q_scale[:, None]).to(tl.float8e4nv)
+
+    ks = tl.load(k_scale_ptr + b_id * H_KV + hkv_id).to(tl.float32)
+    vs = tl.load(v_scale_ptr + b_id * H_KV + hkv_id).to(tl.float32)
+    qk_scale_vec = q_scale * (ks * sm_scale)
+
+    chunk_len = tl.cdiv(seq_len, SPLIT_K)
+    start_s = split_id * chunk_len
+    end_s = tl.minimum(start_s + chunk_len, seq_len)
+
+    k_base = k_fp8_ptr + b_id * stride_kb + hkv_id * stride_kh
+    v_base = v_fp8_ptr + b_id * stride_vb + hkv_id * stride_vh
+
+    m_i = tl.full([PAD_G], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([PAD_G], dtype=tl.float32)
+    acc = tl.zeros([PAD_G, BLOCK_D], dtype=tl.float32)
+    zero_fp8 = tl.zeros([1, 1], dtype=tl.float8e4nv)
+
+    for start_n in range(start_s, end_s, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        valid_n = offs_n < end_s
+
+        k_tile = tl.load(
+            k_base + offs_n[:, None] * stride_kl + offs_d[None, :],
+            mask=valid_n[:, None],
+            other=zero_fp8,
+        )
+        # Native Ada sm_89 e4m3 x e4m3 -> fp32 Tensor Core MMA
+        qk = tl.dot(q_fp8, tl.trans(k_tile)) * qk_scale_vec[:, None]
+        qk = tl.where(valid_n[None, :], qk, -float("inf"))
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        v_tile = tl.load(
+            v_base + offs_n[:, None] * stride_vl + offs_d[None, :],
+            mask=valid_n[:, None],
+            other=zero_fp8,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.bfloat16))
+        m_i = m_new
+
+    acc = acc * vs
+    bh_ids = b_id * H_Q + hq_ids
+    tl.store(m_part_ptr + bh_ids * stride_mp_bh + split_id, m_i, mask=valid_g)
+    tl.store(l_part_ptr + bh_ids * stride_mp_bh + split_id, l_i, mask=valid_g)
+    o_ptrs = (
+        o_part_ptr
+        + bh_ids[:, None] * stride_op_bh
+        + split_id * stride_op_s
+        + offs_d[None, :]
+    )
+    tl.store(o_ptrs, acc, mask=valid_g[:, None])
+
+
+@triton.jit
+def _standard_splitk_hadamard_reduce_kernel(
+    h_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    out_ptr,
+    stride_mp_bh,
+    stride_op_bh,
+    stride_op_s,
+    stride_out_bh,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    PAD_G: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    USE_HADAMARD: tl.constexpr,
+):
+    """GQA-grouped Split-K LSE reduction with fused Tensor-Core Hadamard output un-rotation."""
+    bkv_id = tl.program_id(0)
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_g = tl.arange(0, PAD_G)
+    valid_g = offs_g < GQA_GROUP
+    offs_d = tl.arange(0, BLOCK_D)
+    offs_s = tl.arange(0, SPLIT_K)
+    hq_ids = hkv_id * GQA_GROUP + offs_g
+    bh_ids = b_id * H_Q + hq_ids
+
+    m_s = tl.load(
+        m_part_ptr + bh_ids[:, None] * stride_mp_bh + offs_s[None, :],
+        mask=valid_g[:, None],
+        other=-float("inf"),
+    )
+    l_s = tl.load(
+        l_part_ptr + bh_ids[:, None] * stride_mp_bh + offs_s[None, :],
+        mask=valid_g[:, None],
+        other=0.0,
+    )
+    m_max = tl.max(m_s, axis=1)
+    m_safe = tl.where(m_max > -1e30, m_max, 0.0)
+    w_s = tl.where(l_s > 0.0, tl.exp(m_s - m_safe[:, None]), 0.0)
+    denom = tl.maximum(tl.sum(w_s * l_s, axis=1), 1e-12)
+
+    numer = tl.zeros([PAD_G, BLOCK_D], dtype=tl.float32)
+    for s_idx in range(SPLIT_K):
+        m_col = tl.load(
+            m_part_ptr + bh_ids * stride_mp_bh + s_idx,
+            mask=valid_g,
+            other=-float("inf"),
+        )
+        l_col = tl.load(
+            l_part_ptr + bh_ids * stride_mp_bh + s_idx,
+            mask=valid_g,
+            other=0.0,
+        )
+        scale_col = tl.where(l_col > 0.0, tl.exp(m_col - m_safe), 0.0)
+        o_col = tl.load(
+            o_part_ptr
+            + bh_ids[:, None] * stride_op_bh
+            + s_idx * stride_op_s
+            + offs_d[None, :],
+            mask=valid_g[:, None],
+            other=0.0,
+        )
+        numer += scale_col[:, None] * o_col
+
+    out_rot = numer / denom[:, None]
+    if USE_HADAMARD:
+        h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+        out = tl.dot(out_rot.to(tl.bfloat16), h_mat)
+    else:
+        out = out_rot
+    tl.store(out_ptr + bh_ids[:, None] * stride_out_bh + offs_d[None, :], out, mask=valid_g[:, None])
+
+
+@triton.jit
+def _ark_fp8_hadamard_stage2_kernel(
+    q_ptr,
+    h_ptr,
+    s_lin_ptr,
+    z_lin_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    out_ptr,
+    sm_scale,
+    eps,
+    stride_qb,
+    stride_qh,
+    stride_sb,
+    stride_sh,
+    stride_sd,
+    stride_zb,
+    stride_zh,
+    stride_mp_bh,
+    stride_op_bh,
+    stride_op_s,
+    stride_out_bh,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    PAD_G: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_EXACT: tl.constexpr,
+    USE_HADAMARD: tl.constexpr,
+):
+    """Fuses unrotated ELU+1 linear summary with Hadamard-unrotated FP8 Split-K landmarks."""
+    bkv_id = tl.program_id(0)
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_g = tl.arange(0, PAD_G)
+    valid_g = offs_g < GQA_GROUP
+    offs_d = tl.arange(0, BLOCK_D)
+    hq_ids = hkv_id * GQA_GROUP + offs_g
+
+    q_ptrs = q_ptr + b_id * stride_qb + hq_ids[:, None] * stride_qh + offs_d[None, :]
+    q_scaled = tl.load(q_ptrs, mask=valid_g[:, None], other=0.0).to(tl.float32) * sm_scale
+    phi_q = tl.where(q_scaled >= 0.0, q_scaled + 1.0, tl.exp(tl.maximum(q_scaled, -80.0)))
+
+    s_base = s_lin_ptr + b_id * stride_sb + hkv_id * stride_sh
+    s_mat = tl.load(s_base + offs_d[:, None] * stride_sd + offs_d[None, :])
+    u_lin = tl.dot(phi_q.to(s_mat.dtype), s_mat)
+
+    z_vec = tl.load(z_lin_ptr + b_id * stride_zb + hkv_id * stride_zh + offs_d).to(tl.float32)
+    d_lin = tl.sum(phi_q * z_vec[None, :], axis=1)
+
+    bh_ids = b_id * H_Q + hq_ids
+    if HAS_EXACT:
+        offs_s = tl.arange(0, SPLIT_K)
+        m_s = tl.load(
+            m_part_ptr + bh_ids[:, None] * stride_mp_bh + offs_s[None, :],
+            mask=valid_g[:, None],
+            other=-float("inf"),
+        )
+        l_s = tl.load(
+            l_part_ptr + bh_ids[:, None] * stride_mp_bh + offs_s[None, :],
+            mask=valid_g[:, None],
+            other=0.0,
+        )
+        m_ex = tl.max(m_s, axis=1)
+        has_ex_row = m_ex > -1e30
+        m_star = tl.where(has_ex_row, tl.maximum(m_ex, 0.0), 0.0)
+
+        w_s = tl.where(l_s > 0.0, tl.exp(m_s - m_star[:, None]), 0.0)
+        l_ex_scaled = tl.sum(w_s * l_s, axis=1)
+
+        u_ex_scaled = tl.zeros([PAD_G, BLOCK_D], dtype=tl.float32)
+        for s_idx in range(SPLIT_K):
+            w_col = tl.load(
+                m_part_ptr + bh_ids * stride_mp_bh + s_idx,
+                mask=valid_g,
+                other=-float("inf"),
+            )
+            l_col = tl.load(
+                l_part_ptr + bh_ids * stride_mp_bh + s_idx,
+                mask=valid_g,
+                other=0.0,
+            )
+            scale_col = tl.where(l_col > 0.0, tl.exp(w_col - m_star), 0.0)
+            o_col = tl.load(
+                o_part_ptr
+                + bh_ids[:, None] * stride_op_bh
+                + s_idx * stride_op_s
+                + offs_d[None, :],
+                mask=valid_g[:, None],
+                other=0.0,
+            )
+            u_ex_scaled += scale_col[:, None] * o_col
+
+        alpha_lin = tl.exp(-m_star)
+        denom = l_ex_scaled + alpha_lin * d_lin + eps
+        ex_part = u_ex_scaled / denom[:, None]
+        if USE_HADAMARD:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+            ex_part = tl.dot(ex_part.to(tl.bfloat16), h_mat)
+        out = ex_part + (alpha_lin[:, None] * u_lin) / denom[:, None]
+    else:
+        out = u_lin / (d_lin[:, None] + eps)
+
+    out_ptrs = out_ptr + bh_ids[:, None] * stride_out_bh + offs_d[None, :]
+    tl.store(out_ptrs, out, mask=valid_g[:, None])
+
+
+def triton_gqa_fp8_hadamard_flash_decode(
+    q: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    h_mat: torch.Tensor,
+    scratch: DecodeScratchBuffers,
+    use_hadamard: bool = True,
+    block_n: int = 64,
+    split_k: int = 16,
+    num_warps: int = 4,
+    num_stages: int = 2,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """Dense GQA Flash-Decoding on native sm_89 FP8 KV cache with fused Hadamard gauge."""
+    bsz, h_q, dim = q.shape
+    _, h_kv, seq_len, _ = k_fp8.shape
+    group = h_q // h_kv
+    pad_g = max(16, triton.next_power_of_2(group))
+    bh = bsz * h_q
+    sm_scale = 1.0 / math.sqrt(dim)
+
+    ck1 = _gqa_fp8_tensorcore_stage1_kernel[(bsz * h_kv, split_k)](
+        q,
+        h_mat,
+        k_fp8,
+        v_fp8,
+        k_scale,
+        v_scale,
+        scratch.m_part,
+        scratch.l_part,
+        scratch.o_part,
+        seq_len,
+        sm_scale,
+        q.stride(0),
+        q.stride(1),
+        k_fp8.stride(0),
+        k_fp8.stride(1),
+        k_fp8.stride(2),
+        v_fp8.stride(0),
+        v_fp8.stride(1),
+        v_fp8.stride(2),
+        scratch.m_part.stride(0),
+        scratch.o_part.stride(0),
+        scratch.o_part.stride(1),
+        H_Q=h_q,
+        H_KV=h_kv,
+        GQA_GROUP=group,
+        PAD_G=pad_g,
+        BLOCK_D=dim,
+        BLOCK_N=block_n,
+        SPLIT_K=split_k,
+        USE_HADAMARD=use_hadamard,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    out_view = scratch.out[:bh].view(bsz, h_q, dim)
+    _standard_splitk_hadamard_reduce_kernel[(bsz * h_kv,)](
+        h_mat,
+        scratch.m_part,
+        scratch.l_part,
+        scratch.o_part,
+        out_view,
+        scratch.m_part.stride(0),
+        scratch.o_part.stride(0),
+        scratch.o_part.stride(1),
+        dim,
+        H_Q=h_q,
+        H_KV=h_kv,
+        GQA_GROUP=group,
+        PAD_G=pad_g,
+        SPLIT_K=split_k,
+        BLOCK_D=dim,
+        USE_HADAMARD=use_hadamard,
+        num_warps=4,
+    )
+    if return_hw_stats:
+        return out_view, _extract_kernel_hw_stats(ck1)
+    return out_view
+
+
+def triton_ark_fp8_selective_fused_decode(
+    q: torch.Tensor,
+    k_exact_fp8: torch.Tensor,
+    v_exact_fp8: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    s_lin: torch.Tensor,
+    z_lin: torch.Tensor,
+    h_mat: torch.Tensor,
+    scratch: DecodeScratchBuffers,
+    use_hadamard: bool = True,
+    block_n: int = 64,
+    split_k: int = 8,
+    num_warps: int = 4,
+    num_stages: int = 2,
+    eps: float = 1e-6,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """Ark-FP8 decode: stream-compacted FP8 Hadamard landmarks + shared-normalizer linear state."""
+    bsz, h_q, dim = q.shape
+    h_kv = s_lin.shape[1]
+    group = h_q // h_kv
+    pad_g = max(16, triton.next_power_of_2(group))
+    bh = bsz * h_q
+    sm_scale = 1.0 / math.sqrt(dim)
+
+    num_exact = int(k_exact_fp8.shape[2])
+    has_exact = num_exact > 0
+    hw_stats = {"n_regs": 0, "n_spills": 0, "shared_mem_bytes": 0}
+
+    if has_exact:
+        ck1 = _gqa_fp8_tensorcore_stage1_kernel[(bsz * h_kv, split_k)](
+            q,
+            h_mat,
+            k_exact_fp8,
+            v_exact_fp8,
+            k_scale,
+            v_scale,
+            scratch.m_part,
+            scratch.l_part,
+            scratch.o_part,
+            num_exact,
+            sm_scale,
+            q.stride(0),
+            q.stride(1),
+            k_exact_fp8.stride(0),
+            k_exact_fp8.stride(1),
+            k_exact_fp8.stride(2),
+            v_exact_fp8.stride(0),
+            v_exact_fp8.stride(1),
+            v_exact_fp8.stride(2),
+            scratch.m_part.stride(0),
+            scratch.o_part.stride(0),
+            scratch.o_part.stride(1),
+            H_Q=h_q,
+            H_KV=h_kv,
+            GQA_GROUP=group,
+            PAD_G=pad_g,
+            BLOCK_D=dim,
+            BLOCK_N=block_n,
+            SPLIT_K=split_k,
+            USE_HADAMARD=use_hadamard,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        hw_stats = _extract_kernel_hw_stats(ck1)
+
+    out_view = scratch.out[:bh].view(bsz, h_q, dim)
+    ck2 = _ark_fp8_hadamard_stage2_kernel[(bsz * h_kv,)](
+        q,
+        h_mat,
+        s_lin,
+        z_lin,
+        scratch.m_part,
+        scratch.l_part,
+        scratch.o_part,
+        out_view,
+        sm_scale,
+        eps,
+        q.stride(0),
+        q.stride(1),
+        s_lin.stride(0),
+        s_lin.stride(1),
+        s_lin.stride(2),
+        z_lin.stride(0),
+        z_lin.stride(1),
+        scratch.m_part.stride(0),
+        scratch.o_part.stride(0),
+        scratch.o_part.stride(1),
+        dim,
+        H_Q=h_q,
+        H_KV=h_kv,
+        GQA_GROUP=group,
+        PAD_G=pad_g,
+        SPLIT_K=split_k,
+        BLOCK_D=dim,
+        HAS_EXACT=has_exact,
+        USE_HADAMARD=use_hadamard,
+        num_warps=4,
+    )
+    if not has_exact:
+        hw_stats = _extract_kernel_hw_stats(ck2)
+    if return_hw_stats:
+        return out_view, hw_stats
+    return out_view
+
+
+# ---------------------------------------------------------------------------
+# 7. Per-Tile (`BLOCK_N=64`) Axis-Aligned Native sm_89 FP8 Kernel (Zero Hadamard Cancellation!)
+# ---------------------------------------------------------------------------
+def quantize_kv_per_tile_fp8_torch(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_n: int = 64,
+    use_hadamard: bool = False,
+    center_keys: bool = False,
+    h_mat: Optional[torch.Tensor] = None,
+    eps: float = 1e-8,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize `[B, H_kv, L, D]` KV per `BLOCK_N` tile into `float8_e4m3fn` + `[B, H_kv, N_tiles]` scales.
+
+    When `center_keys=True` and `use_hadamard=True` (`DC-Centered Tile-Hadamard FP8`), combines:
+    1. Softmax Shift Gauge (`k - mean(k)` removing Qwen2.5's `||mu_K|| ~ 820` QKV bias offset!),
+    2. Orthogonal Inner-Product Gauge (`H_128` dispersing per-token channel outliers),
+    3. Per-Tile (`BLOCK_N=64`) Scale Gauge (isolating BOS Sink L2-norm spikes to Tile 0)!
+    """
+    k_base = (k.float() - k.float().mean(dim=2, keepdim=True)).to(k.dtype) if center_keys else k
+    if use_hadamard:
+        if h_mat is None:
+            h_mat = build_hadamard_matrix_torch(k.shape[-1], device=k.device, dtype=k.dtype)
+        k_src = torch.matmul(k_base, h_mat).float()
+        v_src = torch.matmul(v, h_mat).float()
+    else:
+        k_src = k_base.float()
+        v_src = v.float()
+
+    bsz, h_kv, seq_len, dim = k_src.shape
+    n_tiles = (seq_len + block_n - 1) // block_n
+    pad_len = n_tiles * block_n
+
+    if pad_len != seq_len:
+        k_pad = torch.zeros((bsz, h_kv, pad_len, dim), device=k.device, dtype=torch.float32)
+        v_pad = torch.zeros((bsz, h_kv, pad_len, dim), device=v.device, dtype=torch.float32)
+        k_pad[:, :, :seq_len, :] = k_src
+        v_pad[:, :, :seq_len, :] = v_src
+    else:
+        k_pad = k_src
+        v_pad = v_src
+
+    k_tiles = k_pad.view(bsz, h_kv, n_tiles, block_n, dim)
+    v_tiles = v_pad.view(bsz, h_kv, n_tiles, block_n, dim)
+    k_scale = torch.clamp(k_tiles.abs().amax(dim=(-2, -1)) / 448.0, min=eps).contiguous()
+    v_scale = torch.clamp(v_tiles.abs().amax(dim=(-2, -1)) / 448.0, min=eps).contiguous()
+
+    k_fp8 = (
+        torch.clamp(k_tiles / k_scale[:, :, :, None, None], -448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(bsz, h_kv, pad_len, dim)[:, :, :seq_len, :]
+        .contiguous()
+    )
+    v_fp8 = (
+        torch.clamp(v_tiles / v_scale[:, :, :, None, None], -448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(bsz, h_kv, pad_len, dim)[:, :, :seq_len, :]
+        .contiguous()
+    )
+    return k_fp8, v_fp8, k_scale, v_scale
+
+
+@triton.jit
+def _gqa_per_tile_fp8_tensorcore_stage1_kernel(
+    q_ptr,
+    h_ptr,
+    k_fp8_ptr,
+    v_fp8_ptr,
+    k_tscale_ptr,
+    v_tscale_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    seq_len,
+    sm_scale,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_kh,
+    stride_kl,
+    stride_vb,
+    stride_vh,
+    stride_vl,
+    stride_tsb,
+    stride_tsh,
+    stride_mp_bh,
+    stride_op_bh,
+    stride_op_s,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    PAD_G: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_HADAMARD: tl.constexpr,
+):
+    """Per-tile (`BLOCK_N=64`) native sm_89 FP8 Tensor-Core Split-K Stage-1 (optional Hadamard gauge)."""
+    bkv_id = tl.program_id(0)
+    split_id = tl.program_id(1)
+
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_g = tl.arange(0, PAD_G)
+    valid_g = offs_g < GQA_GROUP
+    offs_d = tl.arange(0, BLOCK_D)
+    hq_ids = hkv_id * GQA_GROUP + offs_g
+
+    q_ptrs = q_ptr + b_id * stride_qb + hq_ids[:, None] * stride_qh + offs_d[None, :]
+    q_raw = tl.load(q_ptrs, mask=valid_g[:, None], other=0.0)
+    if USE_HADAMARD:
+        h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+        q_f32 = tl.dot(q_raw, h_mat)
+    else:
+        q_f32 = q_raw.to(tl.float32)
+    q_amax = tl.max(tl.abs(q_f32), axis=1)
+    q_scale = tl.maximum(q_amax / 448.0, 1e-8)
+    q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
+    q_sm_vec = q_scale * sm_scale
+
+    # Align split chunk boundaries to multiples of BLOCK_N so each iteration maps 1-to-1 to tile_id!
+    total_tiles = tl.cdiv(seq_len, BLOCK_N)
+    tiles_per_split = tl.cdiv(total_tiles, SPLIT_K)
+    start_tile = split_id * tiles_per_split
+    end_tile = tl.minimum(start_tile + tiles_per_split, total_tiles)
+
+    k_base = k_fp8_ptr + b_id * stride_kb + hkv_id * stride_kh
+    v_base = v_fp8_ptr + b_id * stride_vb + hkv_id * stride_vh
+    ks_base = k_tscale_ptr + b_id * stride_tsb + hkv_id * stride_tsh
+    vs_base = v_tscale_ptr + b_id * stride_tsb + hkv_id * stride_tsh
+
+    m_i = tl.full([PAD_G], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([PAD_G], dtype=tl.float32)
+    acc = tl.zeros([PAD_G, BLOCK_D], dtype=tl.float32)
+    zero_fp8 = tl.zeros([1, 1], dtype=tl.float8e4nv)
+
+    for tile_id in range(start_tile, end_tile):
+        start_n = tile_id * BLOCK_N
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        valid_n = offs_n < seq_len
+
+        ks = tl.load(ks_base + tile_id).to(tl.float32)
+        vs = tl.load(vs_base + tile_id).to(tl.float32)
+
+        k_tile = tl.load(
+            k_base + offs_n[:, None] * stride_kl + offs_d[None, :],
+            mask=valid_n[:, None],
+            other=zero_fp8,
+        )
+        qk = tl.dot(q_fp8, tl.trans(k_tile)) * (q_sm_vec * ks)[:, None]
+        qk = tl.where(valid_n[None, :], qk, -float("inf"))
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        v_tile = tl.load(
+            v_base + offs_n[:, None] * stride_vl + offs_d[None, :],
+            mask=valid_n[:, None],
+            other=zero_fp8,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.bfloat16)) * vs
+        m_i = m_new
+
+    bh_ids = b_id * H_Q + hq_ids
+    tl.store(m_part_ptr + bh_ids * stride_mp_bh + split_id, m_i, mask=valid_g)
+    tl.store(l_part_ptr + bh_ids * stride_mp_bh + split_id, l_i, mask=valid_g)
+    o_ptrs = (
+        o_part_ptr
+        + bh_ids[:, None] * stride_op_bh
+        + split_id * stride_op_s
+        + offs_d[None, :]
+    )
+    tl.store(o_ptrs, acc, mask=valid_g[:, None])
+
+
+def triton_ark_per_tile_fp8_selective_fused_decode(
+    q: torch.Tensor,
+    k_exact_fp8: torch.Tensor,
+    v_exact_fp8: torch.Tensor,
+    k_tile_scale: torch.Tensor,
+    v_tile_scale: torch.Tensor,
+    s_lin: torch.Tensor,
+    z_lin: torch.Tensor,
+    scratch: DecodeScratchBuffers,
+    use_hadamard: bool = False,
+    h_mat: Optional[torch.Tensor] = None,
+    pure_softmax: bool = False,
+    block_n: int = 64,
+    split_k: int = 8,
+    num_warps: int = 4,
+    num_stages: int = 2,
+    eps: float = 1e-6,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """Per-Tile (`BLOCK_N=64`) FP8 decode supporting both Axis-Aligned and Tile-Hadamard gauges."""
+    bsz, h_q, dim = q.shape
+    h_kv = k_exact_fp8.shape[1] if pure_softmax else s_lin.shape[1]
+    group = h_q // h_kv
+    pad_g = max(16, triton.next_power_of_2(group))
+    bh = bsz * h_q
+    sm_scale = 1.0 / math.sqrt(dim)
+    dummy_h = h_mat if h_mat is not None else q
+
+    num_exact = int(k_exact_fp8.shape[2])
+    has_exact = num_exact > 0
+    hw_stats = {"n_regs": 0, "n_spills": 0, "shared_mem_bytes": 0}
+
+    if has_exact:
+        ck1 = _gqa_per_tile_fp8_tensorcore_stage1_kernel[(bsz * h_kv, split_k)](
+            q,
+            dummy_h,
+            k_exact_fp8,
+            v_exact_fp8,
+            k_tile_scale,
+            v_tile_scale,
+            scratch.m_part,
+            scratch.l_part,
+            scratch.o_part,
+            num_exact,
+            sm_scale,
+            q.stride(0),
+            q.stride(1),
+            k_exact_fp8.stride(0),
+            k_exact_fp8.stride(1),
+            k_exact_fp8.stride(2),
+            v_exact_fp8.stride(0),
+            v_exact_fp8.stride(1),
+            v_exact_fp8.stride(2),
+            k_tile_scale.stride(0),
+            k_tile_scale.stride(1),
+            scratch.m_part.stride(0),
+            scratch.o_part.stride(0),
+            scratch.o_part.stride(1),
+            H_Q=h_q,
+            H_KV=h_kv,
+            GQA_GROUP=group,
+            PAD_G=pad_g,
+            BLOCK_D=dim,
+            BLOCK_N=block_n,
+            SPLIT_K=split_k,
+            USE_HADAMARD=use_hadamard,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        hw_stats = _extract_kernel_hw_stats(ck1)
+
+    out_view = scratch.out[:bh].view(bsz, h_q, dim)
+    if pure_softmax:
+        _standard_splitk_hadamard_reduce_kernel[(bsz * h_kv,)](
+            dummy_h,
+            scratch.m_part,
+            scratch.l_part,
+            scratch.o_part,
+            out_view,
+            scratch.m_part.stride(0),
+            scratch.o_part.stride(0),
+            scratch.o_part.stride(1),
+            dim,
+            H_Q=h_q,
+            H_KV=h_kv,
+            GQA_GROUP=group,
+            PAD_G=pad_g,
+            SPLIT_K=split_k,
+            BLOCK_D=dim,
+            USE_HADAMARD=use_hadamard,
+            num_warps=4,
+        )
+    else:
+        ck2 = _ark_fp8_hadamard_stage2_kernel[(bsz * h_kv,)](
+            q,
+            dummy_h,
+            s_lin,
+            z_lin,
+            scratch.m_part,
+            scratch.l_part,
+            scratch.o_part,
+            out_view,
+            sm_scale,
+            eps,
+            q.stride(0),
+            q.stride(1),
+            s_lin.stride(0),
+            s_lin.stride(1),
+            s_lin.stride(2),
+            z_lin.stride(0),
+            z_lin.stride(1),
+            scratch.m_part.stride(0),
+            scratch.o_part.stride(0),
+            scratch.o_part.stride(1),
+            dim,
+            H_Q=h_q,
+            H_KV=h_kv,
+            GQA_GROUP=group,
+            PAD_G=pad_g,
+            SPLIT_K=split_k,
+            BLOCK_D=dim,
+            HAS_EXACT=has_exact,
+            USE_HADAMARD=use_hadamard,
+            num_warps=4,
+        )
+        if not has_exact:
+            hw_stats = _extract_kernel_hw_stats(ck2)
+    if return_hw_stats:
+        return out_view, hw_stats
+    return out_view

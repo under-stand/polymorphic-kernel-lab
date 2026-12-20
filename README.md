@@ -12,6 +12,10 @@ First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot
    * Discovers and resolves the **Marchenko-Pastur `N < d` nullspace scrambling collapse** via **Identity-Gauge Ridge Orthogonal Procrustes** (`L6 -> L18` factual entity transplant jumps **`2/10 -> 10/10`**, 2-layer query cosine reaches **`0.9523`**), achieves **`5/5 (100%)` zero-training 8K multi-depth passkey recall** at `12.5%` KV via Triton 3.6 (`StreamingLLM` gets `1/5`), and **hides `81.46%` of PCIe Gen4 H2D offload latency** (`38.40 -> 22.67 ms`, **`1.694x` speedup**, `3.50 GiB -> 48 MiB` GPU KV VRAM).
 4. **Post-Training Sharpening Tax (`PTGS`), `LeJEPA / SIGReg` Spectral Audit & Early-Exit Boundary Study ([`QWEN25_V03_BOUNDARIES.md`](results/l20-sm89/QWEN25_V03_BOUNDARIES.md))**:
    * Eliminates the **`25.0pp` Sharpening Tax** on `Qwen2.5-1.5B` multi-step math reasoning via token-entropy-adaptive tempering (`PTGS`: **`pass@16` jumps from `75.0%` to `100.0%`**, `pass@8` `68.7% -> 78.3%`); resolves the `LeJEPA / SIGReg` anisotropy-vs-invariance tension (`Layer 28` cone `d_eff = 11.76`, BOS sink `d_eff = 1.00`, ZCA de-coning `Acc@1` **`54.2% -> 83.3%`**); and proves why unit-sphere orthogonal `Plato-Spec` beats unconstrained linear lenses (`30.8% vs 18.5%` acceptance) while establishing the exact nonlinear MLP ceiling separating untied LLMs from weight-tied `Floodgates` looped models.
+5. **Native `sm_89` `FP8 E4M3FN` Secondary `128K` L2 Phase Transition, Three-Gauge `FP8` KV Triad & L2-Resident Polymorphic `Plato-EAGLE (OPD)` ([`QWEN25_V04_FP8_EAGLE.md`](results/l20-sm89/QWEN25_V04_FP8_EAGLE.md))**:
+   * **Handwritten Triton 3.6 Native `tl.float8e4nv` Kernels (`128K` L2 Re-Capture)**: At `L = 131,072` (`B=4`), `Ark BF16` (`128.5 MiB > 96 MiB` L2) spills out of L20's L2 cache (`33.9 -> 188.4 µs`), whereas **`Ark Per-Tile FP8` (`64.5 MiB < 96 MiB` L2, `16x` KV compression)** re-captures L2 residency, achieving **`139.3 µs` cold (`11.10x` vs Dense BF16) and `41.19 µs` warm CUDA Graph (`34.90x` vs Dense BF16, `4.57x` vs `Ark BF16`, `cosine = 0.9998`)**.
+   * **Three-Gauge `FP8` KV Triad on Real 28-Layer `Qwen2.5-1.5B-Instruct`**: Uncovers Layer 0's **`49.3x` QKV-bias Key DC offset (`||mu_K|| = 778.2` vs `||sigma_K|| = 15.8`)** and `E4M3FN` Hadamard Sink cancellation duality; combining Softmax Shift-Invariant Key Centering ($k_j - \mu_K$) + $H_{128}$ Hadamard + `BLOCK_N=64` Per-Tile FP8 slashes 28-layer KL divergence by **`334.4x` (`1.2834 -> 0.00384`)**, lifts Top-1 match to **`16/16` (`100%`)**, and flips `4K` 4-depth passkey recall from **`0/4` to `4/4` (`100%`) even at `16x` KV compression**.
+   * **L2-Resident `16K`-Shortlist `Plato-EAGLE (OPD)` + Polymorphic `PLD` Cascade**: Exposes `Qwen2.5-1.5B`'s `151,936`-vocab `lm_head` L2 thrash (`445.1 MiB = 81.9%` of 1-layer draft weight bytes); replacing draft-only readout with an anti-leakage `48.0 MiB < 96 MiB` L2 shortlist + logit-margin dynamic halting + $O(1)$ variable-length `PLD` cascade breaks `v0.3`'s `0.543x` linear ceiling to reach **`1.477x` overall (`98.33 vs 66.58 tok/s`), `1.227x` open-domain, and `1.853x` grounded Agent/Code speedup (up to `2.839x`)** with **`1024/1024` (`100%`) lossless target verification**.
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -40,12 +44,14 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 6 handwritten Triton 3.6 kernels (Naive, GQA Flash, 2 Sparse Traps, 2 Ark Fused)
+    triton_kernels.py      # 9 handwritten Triton 3.6 kernels (BF16 & Native sm_89 tl.float8e4nv FP8 Split-K / Ark)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
     spec_and_spectrum.py   # Self-speculative speedup envelope, Cramér-Wold SIGReg test, d_eff & PTGS entropy tempering
     qwen_v03_l20_study.py  # Real Qwen2.5-1.5B-Instruct PTGS pass@16, SIGReg spectral paradox & Plato-Spec boundary runner
+    fp8_and_eagle.py       # Exact E4M3FN LUT, Three-Gauge Hadamard/Centering/Tile codecs, 128K L2 & EAGLE byte-cost models
+    qwen_v04_l20_study.py  # Real L20 128K Ark-FP8 L2 recapture, Qwen2.5 334x KL FP8 Triad & Polymorphic Plato-EAGLE OPD
   results/
     l20-sm89/
       benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
@@ -54,10 +60,13 @@ polymorphic-kernel-lab/
       QWEN25_PLASD.md      # Mathematical & systems report for the Qwen2.5-1.5B PLASD study
       qwen25_v03_l20.json  # Real Qwen2.5-1.5B-Instruct PTGS pass@K, SIGReg spectrum & early-exit telemetry
       QWEN25_V03_BOUNDARIES.md # Empirical report on Sharpening Tax, SIGReg paradox & early-exit nonlinear ceiling
+      qwen25_v04_l20.json  # Real L20 128K FP8 phase transition, 28-layer FP8 KL/passkey & Plato-EAGLE OPD telemetry
+      QWEN25_V04_FP8_EAGLE.md  # First-principles report on 128K Ark-FP8, Three-Gauge FP8 Triad & Polymorphic Speculation
   tests/
     test_polykern.py       # CPU FP64 invariant tests + GPU Triton-vs-FP64 parity & zero-spill tests
     test_plasd.py          # Marchenko-Pastur Ridge Procrustes, chaining, Shared-KV needle & dual-stream tests
     test_spec_and_spectrum.py # SIGReg Cramér-Wold test, full-vs-subspace whitening, self-spec & pass@K tests
+    test_fp8_and_eagle.py  # Hadamard involution, E4M3FN cancellation duality, Three-Gauge Triad & sm_89 FP8 kernel parity
 ```
 
 ## Quick Start
