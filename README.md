@@ -19,6 +19,10 @@ First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot
 6. **Production Calibration vs C++/CUDA `FlashInfer 0.6.11` & `PyTorch 2.11 SDPA`, 10th Fused Write Kernel, `PMST` Multiplexed Prefix-Trie Speculation & Full-28L CUDA-Graph Batch Crossover ([`QWEN25_V05_FLASHINFER_PMST.md`](results/l20-sm89/QWEN25_V05_FLASHINFER_PMST.md))**:
    * **Zero-Strawman `FlashInfer 0.6.11` Head-to-Head + 10th Fused Epilogue Kernel**: Handwritten Triton 3.6 Dense BF16 matches C++ `FlashInfer 0.6.11` within **`0.02%` (`1,437.5 vs 1,437.2 µs`, `cos = 0.999993`)** at `128K`, while `Ark Per-Tile FP8` beats **`FlashInfer 0.6.11` C++ Paged FP8** (`512 MiB > 96 MiB` L2) by **`6.71x` cold and `17.99x` warm L2 (`41.08 vs 738.90 µs`)** and slashes `Qwen2.5-1.5B` Layer-0 FP8 RMSE by **`7.53x`**. Our 10th `@triton.jit` kernel fuses `RoPE + (k - mu_K) + H_128 + Tile-64 E4M3FN` into 1 zero-spill pass (**`5.39x–12.92x` faster** than PyTorch eager).
    * **Polymorphic Multiplexed Speculative Tree (`PMST`) & Full-Model `28`-Layer CUDA Graph (`B = 1..128`)**: Multiplexes `PLD` and parallel-sibling `Plato-EAGLE (OPD)` Top-K branches into an `M <= 8` prefix-trie verified in 1 2D ancestor-masked pass (`100.59 tok/s` eager, pure neural open-domain **`1.043x -> 1.164x`** up to `1.290x`, `PMST` open-domain **`1.273x`** up to `1.510x`, `1024/1024` lossless). Full 28-layer CUDA Graph removes `59.0%` CPU launch tax (`M=1: 14.83 -> 6.08 ms`, **`257.5 tok/s` with `PMST`**) and maps the exact `B = 1 -> 128` adaptive tree-throttling schedule (`7 -> 5 -> 1 -> 0`, scaling from **`257.5` to `14,064.5 tok/s`** while avoiding fixed-tree `0.65x / 0.32x` Tensor-Core saturation collapse at `B = 64 / 128`).
+7. **Paged 1-`int32` Bitmask `FP8` Tree Verification, Cross-Generation `Qwen3` `QK-Norm` Mega-Wavelength Beacon Migration & `48`-Layer `30.5B` `W4A16` Sparse MoE `CUDA Graph` Speculative Wall ([`QWEN3_MOE_V06_PAGED_TREE_AND_BEACONS.md`](results/l20-sm89/QWEN3_MOE_V06_PAGED_TREE_AND_BEACONS.md))**:
+   * **11th Handwritten Triton Kernel (`triton_paged_tree_fp8_gqa_verify`)**: Packs `GQA * M_tree = 64` tree queries into 1 `[64, 128]` native `FP8` Tensor-Core tile (`100%` MMA row utilization — verifying `8` tree nodes in `1.18x` the latency of `1` token!), streams scrambled Paged `FP8` KV strictly ONCE, and evaluates heterogeneous 2D prefix-trie masks from 1 `int32` bitmask register (`0` HBM mask bytes), beating C++ **`FlashInfer 0.6.11` `BatchPrefill(custom_mask)` by `1.68x` (Dense FP8) and `10.88x` (`Ark-FP8` `<96 MiB` L2, `135.2 vs 1,470.8 µs`, `43.0x` vs `8x FlashInfer FP8`)** at `128K`.
+   * **Cross-Generation `Qwen3-30B-A3B` `QK-Norm` Beacon Migration & Cauchy-Schwarz Four-Gauge Quartet**: Proves across **all `48/48` layers** of real `Qwen3-30B-A3B` that removing QKV biases causes attention beacons to migrate into multiplicative `k_norm.weight` spikes (`34.50` / `7.99x` crest in Layer 3 at `2.22M`-token wavelength RoPE pair `j=53`); derives the closed-form Cauchy-Schwarz optimal channel gauge $s_d^* = \sqrt{\sigma_{K,d}/\sigma_{Q,d}}$ slashing Layer-3 `FP8` RMSE by **`4.46x` over Three-Gauge (`cos: 0.9772 -> 0.9989`)** and winning across all audited layers (up to **`4.00x`** vs stock `FP8` on Layer 36).
+   * **12th & 13th Handwritten Triton Kernels (`W4A16` Grouped MoE + Zero-Sync Single-CTA Packer) & `48`-Layer `30.5B` `CUDA Graph` (`EC-PMST`)**: Compresses `6,144` experts (`56.9 -> 18.1 GiB` VRAM) with **`4.26x–12.40x`** speedup over `BF16` Gather (`27.3x–44.2x` vs PyTorch `W4A16`), captures **all `48` layers of `30.5B` `Qwen3-30B-A3B` into 1 `torch.cuda.CUDAGraph()`** (`11.97 ms/step = 83.6 tok/s` greedy, up to **`182.7 tok/s` [`2.15x`] on grounded Code/SQL**), exposes the `4.41x` (`8 -> 35.3` experts/layer) MoE Expert-Union Wall, and restores net gain via lossless **`EC-PMST`** (`89.4 tok/s` CG / `1.45x` zero-sync eager) without the `3,940x` KL collapse of lossy router biasing.
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -47,7 +51,7 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 10 handwritten Triton 3.6 kernels (BF16, Native sm_89 FP8 Split-K/Ark & Fused 3-Gauge Write)
+    triton_kernels.py      # 13 handwritten Triton kernels (BF16, Native sm_89 FP8, Paged-Tree Bitmask & W4A16 MoE)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
@@ -57,6 +61,8 @@ polymorphic-kernel-lab/
     qwen_v04_l20_study.py  # Real L20 128K Ark-FP8 L2 recapture, Qwen2.5 334x KL FP8 Triad & Polymorphic Plato-EAGLE OPD
     pmst_and_flashinfer.py # Level-order Prefix-Trie PMST, 2D ancestor mask, lossless tree-walk & Batch Roofline throttling
     qwen_v05_l20_study.py  # FlashInfer 0.6.11 head-to-head, 10th fused FP8 write kernel, PMST & 28L CUDA-Graph crossover
+    moe_and_paged_tree.py  # 1-int32 tree bitmask, W4A16-G32 MoE codec, Cauchy-Schwarz 4-Gauge & EC-PMST coalition pruning
+    qwen3_moe_v06_l20_study.py # Real 48L Qwen3-30B-A3B (6,144 experts) CUDA-Graph MoE, QK-Norm beacons & Paged-Tree FP8
   results/
     l20-sm89/
       benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
@@ -69,12 +75,15 @@ polymorphic-kernel-lab/
       QWEN25_V04_FP8_EAGLE.md  # First-principles report on 128K Ark-FP8, Three-Gauge FP8 Triad & Polymorphic Speculation
       qwen25_v05_l20.json  # Real L20 FlashInfer 0.6.11 head-to-head, 10th fused FP8 kernel, PMST & 28L CUDA-Graph telemetry
       QWEN25_V05_FLASHINFER_PMST.md # Production FlashInfer calibration, PMST prefix-trie & B=1..128 Roofline report
+      qwen3_moe_v06_l20.json # Real L20 128K Paged-Tree FP8, 48L Qwen3-30B-A3B QK-Norm beacons & W4A16 MoE telemetry
+      QWEN3_MOE_V06_PAGED_TREE_AND_BEACONS.md # Paged-Tree FP8, Cauchy-Schwarz 4-Gauge & 30.5B MoE Expert-Union report
   tests/
     test_polykern.py       # CPU FP64 invariant tests + GPU Triton-vs-FP64 parity & zero-spill tests
     test_plasd.py          # Marchenko-Pastur Ridge Procrustes, chaining, Shared-KV needle & dual-stream tests
     test_spec_and_spectrum.py # SIGReg Cramér-Wold test, full-vs-subspace whitening, self-spec & pass@K tests
     test_fp8_and_eagle.py  # Hadamard involution, E4M3FN cancellation duality, Three-Gauge Triad & sm_89 FP8 kernel parity
     test_pmst_and_flashinfer.py # Prefix-trie multiplexing, 2D ancestor mask, lossless hedge rescue & 10th fused kernel parity
+    test_moe_and_paged_tree.py # 1-int32 bitmask, W4A16-G32 roundtrip, Cauchy-Schwarz 4-Gauge & 11th-13th GPU kernel parity
 ```
 
 ## Quick Start

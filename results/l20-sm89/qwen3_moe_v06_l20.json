@@ -1,0 +1,899 @@
+{
+  "hardware": {
+    "gpu_name": "NVIDIA L20",
+    "compute_capability": "sm_89",
+    "l2_cache_mib": 96.0,
+    "pytorch_version": "2.11.0+cu130",
+    "flashinfer_version": "0.2.5"
+  },
+  "models_evaluated": [
+    "Qwen2.5-1.5B-Instruct (28L Dense GQA 12:2, QKV-Bias)",
+    "Qwen3-VL-30B-A3B-Instruct (48L Fine-Grained 128-Expert Top-8 Sparse MoE, W4A16-G32, QK-Norm GQA 32:4)"
+  ],
+  "elapsed_total_seconds": 83.29404736310244,
+  "exp1_paged_tree_fp8_verification": {
+    "65536": {
+      "config": "B=4, M_tree=8, GQA=32:4, D=128, page_size=64",
+      "kernel_11_hw_stats": {
+        "n_regs": 255,
+        "n_spills": 0,
+        "shared_mem_bytes": 49152
+      },
+      "cosine_triton_paged_tree_fp8_vs_exact_bf16": 0.9988987445831299,
+      "cosine_flashinfer_custom_mask_vs_exact_bf16": 0.9999940991401672,
+      "paths": {
+        "8x_flashinfer_0.6.11_batch_decode_paged_bf16": {
+          "cold_us": 6565.887928009033,
+          "warm_us": 5823.800048828125
+        },
+        "8x_flashinfer_0.6.11_batch_decode_paged_fp8": {
+          "cold_us": 3073.024034500122,
+          "warm_us": 2943.0886840820312
+        },
+        "pytorch_2.11_sdpa_bf16_materialized_tree_mask": {
+          "cold_us": 54608.70361328125,
+          "warm_us": 54448.8916015625
+        },
+        "flashinfer_0.6.11_batch_prefill_paged_bf16_custom_tree_mask": {
+          "cold_us": 848.8959968090057,
+          "warm_us": 742.7584171295166
+        },
+        "triton_3.6_paged_tree_fp8_dense_1pass_bitmask": {
+          "cold_us": 635.9040141105652,
+          "warm_us": 474.15294647216797,
+          "warm_speedup_vs_fi_custom_mask_bf16": 1.5664954159957232,
+          "warm_speedup_vs_8x_fi_decode_fp8": 6.20704501781428,
+          "cold_speedup_vs_fi_custom_mask_bf16": 1.3349436046513263
+        },
+        "triton_3.6_paged_tree_ark_fp8_l2_resident_bitmask": {
+          "active_kv_mib": 32.0,
+          "cold_us": 108.5439994931221,
+          "warm_us": 85.96480369567871,
+          "warm_speedup_vs_fi_custom_mask_bf16": 8.64026188856235,
+          "warm_speedup_vs_8x_fi_decode_fp8": 34.235972834891435,
+          "cold_speedup_vs_fi_custom_mask_bf16": 7.820754724104266
+        }
+      },
+      "m_tree_scaling_128k": {}
+    },
+    "131072": {
+      "config": "B=4, M_tree=8, GQA=32:4, D=128, page_size=64",
+      "kernel_11_hw_stats": {
+        "n_regs": 255,
+        "n_spills": 0,
+        "shared_mem_bytes": 49152
+      },
+      "cosine_triton_paged_tree_fp8_vs_exact_bf16": 0.998914361000061,
+      "cosine_flashinfer_custom_mask_vs_exact_bf16": 0.999994158744812,
+      "paths": {
+        "8x_flashinfer_0.6.11_batch_decode_paged_bf16": {
+          "cold_us": 12978.17611694336,
+          "warm_us": 11478.399658203125
+        },
+        "8x_flashinfer_0.6.11_batch_decode_paged_fp8": {
+          "cold_us": 5944.320201873779,
+          "warm_us": 5812.8997802734375
+        },
+        "pytorch_2.11_sdpa_bf16_materialized_tree_mask": {
+          "cold_us": 116219.90203857422,
+          "warm_us": 115914.580078125
+        },
+        "flashinfer_0.6.11_batch_prefill_paged_bf16_custom_tree_mask": {
+          "cold_us": 1579.4559717178345,
+          "warm_us": 1470.8288192749023
+        },
+        "triton_3.6_paged_tree_fp8_dense_1pass_bitmask": {
+          "cold_us": 958.4640264511108,
+          "warm_us": 873.0777740478516,
+          "warm_speedup_vs_fi_custom_mask_bf16": 1.6846481069558064,
+          "warm_speedup_vs_8x_fi_decode_fp8": 6.657940395530954,
+          "cold_speedup_vs_fi_custom_mask_bf16": 1.6479032369801716
+        },
+        "triton_3.6_paged_tree_ark_fp8_l2_resident_bitmask": {
+          "active_kv_mib": 64.0,
+          "cold_us": 202.72000133991241,
+          "warm_us": 135.16799926757812,
+          "warm_speedup_vs_fi_custom_mask_bf16": 10.881486943986308,
+          "warm_speedup_vs_8x_fi_decode_fp8": 43.004999791157964,
+          "cold_speedup_vs_fi_custom_mask_bf16": 7.791317883179513
+        }
+      },
+      "m_tree_scaling_128k": {
+        "1": {
+          "gqa_times_m_rows": 8,
+          "tensor_core_mma_row_utilization_pct": 50.0,
+          "dense_paged_fp8_cold_us": 845.7279801368713,
+          "dense_paged_fp8_warm_us": 741.0991668701172,
+          "ark_paged_fp8_cold_us": 151.5520066022873,
+          "ark_paged_fp8_warm_us": 61.35295867919922
+        },
+        "2": {
+          "gqa_times_m_rows": 16,
+          "tensor_core_mma_row_utilization_pct": 100.0,
+          "dense_paged_fp8_cold_us": 852.9919981956482,
+          "dense_paged_fp8_warm_us": 749.9980926513672,
+          "ark_paged_fp8_cold_us": 152.70400047302246,
+          "ark_paged_fp8_warm_us": 62.18751907348633
+        },
+        "4": {
+          "gqa_times_m_rows": 32,
+          "tensor_core_mma_row_utilization_pct": 100.0,
+          "dense_paged_fp8_cold_us": 875.3600120544434,
+          "dense_paged_fp8_warm_us": 776.7244720458984,
+          "ark_paged_fp8_cold_us": 166.9120043516159,
+          "ark_paged_fp8_warm_us": 86.11328125
+        },
+        "8": {
+          "gqa_times_m_rows": 64,
+          "tensor_core_mma_row_utilization_pct": 100.0,
+          "dense_paged_fp8_cold_us": 958.4640264511108,
+          "dense_paged_fp8_warm_us": 872.8880310058594,
+          "ark_paged_fp8_cold_us": 202.62399315834045,
+          "ark_paged_fp8_warm_us": 135.18336296081543
+        }
+      }
+    }
+  },
+  "exp2_cross_gen_qknorm_beacon_migration": {
+    "qwen3_48layer_qknorm_summary": {
+      "max_k_norm_spike_layer": {
+        "layer": 3,
+        "k_norm_max_abs": 34.5,
+        "k_norm_rms": 4.3162665367126465,
+        "k_norm_crest_factor": 7.993018898753152,
+        "k_norm_high_freq_rms": 1.4718106985092163,
+        "k_norm_mid_freq_rms": 2.452908754348755,
+        "k_norm_ultra_low_freq_rms": 6.81071138381958,
+        "top_spike_rotary_pair_j": 53,
+        "top_spike_wavelength_tokens": 2216993.415208403,
+        "q_norm_crest_factor": 2.318730354309082
+      },
+      "mean_48layer_k_norm_crest": 3.3295262160585217,
+      "mean_48layer_high_freq_rms": 1.3792915344238281,
+      "mean_48layer_mid_freq_rms": 1.8212692588567734,
+      "mean_48layer_ultra_low_freq_rms": 2.4590595985452333,
+      "layers_with_ultra_low_gt_high_freq": "48/48",
+      "per_layer_beacons_sample": [
+        {
+          "layer": 0,
+          "k_norm_max_abs": 15.3125,
+          "k_norm_rms": 2.1062681674957275,
+          "k_norm_crest_factor": 7.269966966364961,
+          "k_norm_high_freq_rms": 1.4632012844085693,
+          "k_norm_mid_freq_rms": 1.517896056175232,
+          "k_norm_ultra_low_freq_rms": 2.9432756900787354,
+          "top_spike_rotary_pair_j": 51,
+          "top_spike_wavelength_tokens": 1369057.1904678813,
+          "q_norm_crest_factor": 2.5562047958374023
+        },
+        {
+          "layer": 1,
+          "k_norm_max_abs": 12.75,
+          "k_norm_rms": 2.1767959594726562,
+          "k_norm_crest_factor": 5.857232481765895,
+          "k_norm_high_freq_rms": 1.5212092399597168,
+          "k_norm_mid_freq_rms": 1.8283355236053467,
+          "k_norm_ultra_low_freq_rms": 2.8956515789031982,
+          "top_spike_rotary_pair_j": 49,
+          "top_spike_wavelength_tokens": 845432.1866335442,
+          "q_norm_crest_factor": 1.9261443614959717
+        },
+        {
+          "layer": 3,
+          "k_norm_max_abs": 34.5,
+          "k_norm_rms": 4.3162665367126465,
+          "k_norm_crest_factor": 7.993018898753152,
+          "k_norm_high_freq_rms": 1.4718106985092163,
+          "k_norm_mid_freq_rms": 2.452908754348755,
+          "k_norm_ultra_low_freq_rms": 6.81071138381958,
+          "top_spike_rotary_pair_j": 53,
+          "top_spike_wavelength_tokens": 2216993.415208403,
+          "q_norm_crest_factor": 2.318730354309082
+        },
+        {
+          "layer": 6,
+          "k_norm_max_abs": 3.703125,
+          "k_norm_rms": 1.815963625907898,
+          "k_norm_crest_factor": 2.0392065937711767,
+          "k_norm_high_freq_rms": 1.3412643671035767,
+          "k_norm_mid_freq_rms": 1.743516206741333,
+          "k_norm_ultra_low_freq_rms": 2.230355978012085,
+          "top_spike_rotary_pair_j": 48,
+          "top_spike_wavelength_tokens": 664365.9586683668,
+          "q_norm_crest_factor": 2.0983564853668213
+        },
+        {
+          "layer": 12,
+          "k_norm_max_abs": 10.5625,
+          "k_norm_rms": 1.997975468635559,
+          "k_norm_crest_factor": 5.2866014452185714,
+          "k_norm_high_freq_rms": 1.3107281923294067,
+          "k_norm_mid_freq_rms": 1.7775884866714478,
+          "k_norm_ultra_low_freq_rms": 2.6375572681427,
+          "top_spike_rotary_pair_j": 53,
+          "top_spike_wavelength_tokens": 2216993.415208403,
+          "q_norm_crest_factor": 1.7044496536254883
+        },
+        {
+          "layer": 24,
+          "k_norm_max_abs": 9.5625,
+          "k_norm_rms": 2.050462245941162,
+          "k_norm_crest_factor": 4.663582574577379,
+          "k_norm_high_freq_rms": 1.4035234451293945,
+          "k_norm_mid_freq_rms": 1.9228452444076538,
+          "k_norm_ultra_low_freq_rms": 2.6117727756500244,
+          "top_spike_rotary_pair_j": 53,
+          "top_spike_wavelength_tokens": 2216993.415208403,
+          "q_norm_crest_factor": 1.4959620237350464
+        },
+        {
+          "layer": 36,
+          "k_norm_max_abs": 9.875,
+          "k_norm_rms": 2.1055984497070312,
+          "k_norm_crest_factor": 4.689878073083682,
+          "k_norm_high_freq_rms": 1.438395380973816,
+          "k_norm_mid_freq_rms": 1.997385025024414,
+          "k_norm_ultra_low_freq_rms": 2.6672916412353516,
+          "top_spike_rotary_pair_j": 53,
+          "top_spike_wavelength_tokens": 2216993.415208403,
+          "q_norm_crest_factor": 1.5410741567611694
+        },
+        {
+          "layer": 47,
+          "k_norm_max_abs": 4.8125,
+          "k_norm_rms": 1.6985273361206055,
+          "k_norm_crest_factor": 2.833336795739556,
+          "k_norm_high_freq_rms": 1.449805736541748,
+          "k_norm_mid_freq_rms": 1.6929893493652344,
+          "k_norm_ultra_low_freq_rms": 1.9105987548828125,
+          "top_spike_rotary_pair_j": 52,
+          "top_spike_wavelength_tokens": 1742179.892063678,
+          "q_norm_crest_factor": 4.40736198425293
+        }
+      ]
+    },
+    "qwen3_30b_a3b_qknorm_fp8_kv_eval": {
+      "layer_0": {
+        "dc_to_ac_norm_ratio": 2.4272284678559375,
+        "mu_k_l2_norm": 37.21173858642578,
+        "sigma_k_l2_norm": 15.330958366394043,
+        "post_rope_max_crest_raw": 10.706989288330078,
+        "post_rope_max_crest_three_gauge": 4.043720722198486,
+        "k_norm_weight_crest": 7.269966966364961,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.00013167221914045513,
+            "cosine": 0.9994007349014282,
+            "max_abs_err": 0.004638671875
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.00011972880747634917,
+            "cosine": 0.999497652053833,
+            "max_abs_err": 0.0050048828125
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.00019630693714134395,
+            "cosine": 0.998610258102417,
+            "max_abs_err": 0.006103515625
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.00010599765664665028,
+            "cosine": 0.9995949864387512,
+            "max_abs_err": 0.0062255859375
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 9.37816730584018e-05,
+            "cosine": 0.9996858835220337,
+            "max_abs_err": 0.003173828125
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.4040293252014953,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.1302598171888134
+      },
+      "layer_1": {
+        "dc_to_ac_norm_ratio": 2.525005058449569,
+        "mu_k_l2_norm": 41.320411682128906,
+        "sigma_k_l2_norm": 16.364486694335938,
+        "post_rope_max_crest_raw": 10.339371681213379,
+        "post_rope_max_crest_three_gauge": 4.43621826171875,
+        "k_norm_weight_crest": 5.857232481765895,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.00022521900245919824,
+            "cosine": 0.9993680119514465,
+            "max_abs_err": 0.0064697265625
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.00021813056082464755,
+            "cosine": 0.9994069933891296,
+            "max_abs_err": 0.0059814453125
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.0003786221204791218,
+            "cosine": 0.998212456703186,
+            "max_abs_err": 0.00732421875
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.00020392457372508943,
+            "cosine": 0.999481737613678,
+            "max_abs_err": 0.0028076171875
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.0001835951115936041,
+            "cosine": 0.9995803236961365,
+            "max_abs_err": 0.0025634765625
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.2267156816121034,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.1107298661441787
+      },
+      "layer_3": {
+        "dc_to_ac_norm_ratio": 7.124342387042599,
+        "mu_k_l2_norm": 144.7996826171875,
+        "sigma_k_l2_norm": 20.32463836669922,
+        "post_rope_max_crest_raw": 10.13035774230957,
+        "post_rope_max_crest_three_gauge": 4.109997749328613,
+        "k_norm_weight_crest": 7.993018898753152,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.0007186888251453638,
+            "cosine": 0.9977456331253052,
+            "max_abs_err": 0.01513671875
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0007654252112843096,
+            "cosine": 0.997484564781189,
+            "max_abs_err": 0.01513671875
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.0021273319143801928,
+            "cosine": 0.9801269769668579,
+            "max_abs_err": 0.05084228515625
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.0022405150812119246,
+            "cosine": 0.9772148132324219,
+            "max_abs_err": 0.05419921875
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.0005019166273996234,
+            "cosine": 0.9988595247268677,
+            "max_abs_err": 0.012451171875
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.431888855463534,
+        "rmse_reduction_four_gauge_vs_three_gauge": 4.46391882416766
+      },
+      "layer_12": {
+        "dc_to_ac_norm_ratio": 2.5599456975468837,
+        "mu_k_l2_norm": 41.606353759765625,
+        "sigma_k_l2_norm": 16.252826690673828,
+        "post_rope_max_crest_raw": 11.157240867614746,
+        "post_rope_max_crest_three_gauge": 4.505678653717041,
+        "k_norm_weight_crest": 5.2866014452185714,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.0008384822285734117,
+            "cosine": 0.9983577132225037,
+            "max_abs_err": 0.0126953125
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0008704905048944056,
+            "cosine": 0.9985599517822266,
+            "max_abs_err": 0.015625
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.0006723063415847719,
+            "cosine": 0.9989441633224487,
+            "max_abs_err": 0.01019287109375
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.0007210124167613685,
+            "cosine": 0.9987859129905701,
+            "max_abs_err": 0.0108642578125
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.0004197614616714418,
+            "cosine": 0.9995898008346558,
+            "max_abs_err": 0.0069580078125
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.9975207472231302,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.7176717793252867
+      },
+      "layer_24": {
+        "dc_to_ac_norm_ratio": 1.5009848793378695,
+        "mu_k_l2_norm": 26.073036193847656,
+        "sigma_k_l2_norm": 17.37061882019043,
+        "post_rope_max_crest_raw": 10.986929893493652,
+        "post_rope_max_crest_three_gauge": 4.240536689758301,
+        "k_norm_weight_crest": 4.663582574577379,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.002064013620838523,
+            "cosine": 0.9983066320419312,
+            "max_abs_err": 0.056304931640625
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0020630022045224905,
+            "cosine": 0.9982088804244995,
+            "max_abs_err": 0.0888671875
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.0011481496039777994,
+            "cosine": 0.999392032623291,
+            "max_abs_err": 0.03955078125
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.0012748893350362778,
+            "cosine": 0.9992900490760803,
+            "max_abs_err": 0.05224609375
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.0010646756272763014,
+            "cosine": 0.999476432800293,
+            "max_abs_err": 0.0263671875
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.9386314178326507,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.1974438996953034
+      },
+      "layer_36": {
+        "dc_to_ac_norm_ratio": 1.5337436117474201,
+        "mu_k_l2_norm": 26.12615203857422,
+        "sigma_k_l2_norm": 17.034236907958984,
+        "post_rope_max_crest_raw": 10.936304092407227,
+        "post_rope_max_crest_three_gauge": 4.619786262512207,
+        "k_norm_weight_crest": 4.689878073083682,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.006257522385567427,
+            "cosine": 0.9937966465950012,
+            "max_abs_err": 0.1868896484375
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0019948494154959917,
+            "cosine": 0.9993403553962708,
+            "max_abs_err": 0.06396484375
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.0021610434632748365,
+            "cosine": 0.9992204904556274,
+            "max_abs_err": 0.082763671875
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.0017073273193091154,
+            "cosine": 0.9995194673538208,
+            "max_abs_err": 0.05810546875
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.00156540353782475,
+            "cosine": 0.9995862245559692,
+            "max_abs_err": 0.04638671875
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 3.997386127198065,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.0906627448163173
+      },
+      "layer_47": {
+        "dc_to_ac_norm_ratio": 1.3402073024889334,
+        "mu_k_l2_norm": 19.394533157348633,
+        "sigma_k_l2_norm": 14.471293449401855,
+        "post_rope_max_crest_raw": 9.788031578063965,
+        "post_rope_max_crest_three_gauge": 4.546980381011963,
+        "k_norm_weight_crest": 2.833336795739556,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.010350711643695831,
+            "cosine": 0.9995415210723877,
+            "max_abs_err": 0.203125
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0115733090788126,
+            "cosine": 0.9994213581085205,
+            "max_abs_err": 0.24609375
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.014752471819519997,
+            "cosine": 0.9990598559379578,
+            "max_abs_err": 0.28515625
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.011003643274307251,
+            "cosine": 0.9994808435440063,
+            "max_abs_err": 0.2734375
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.00879599992185831,
+            "cosine": 0.9996659755706787,
+            "max_abs_err": 0.1640625
+          }
+        },
+        "rmse_reduction_four_gauge_vs_stock": 1.1767521300192394,
+        "rmse_reduction_four_gauge_vs_three_gauge": 1.25098264802878
+      }
+    },
+    "qwen25_1p5b_qkvbias_fp8_kv_eval": {
+      "layer_0": {
+        "dc_to_ac_norm_ratio": 43.306321876283384,
+        "mu_k_l2_norm": 778.3677978515625,
+        "sigma_k_l2_norm": 17.97353744506836,
+        "post_rope_max_crest_raw": 4.401708126068115,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.13915495574474335,
+            "cosine": 0.902843713760376,
+            "max_abs_err": 4.8046875
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.18266025185585022,
+            "cosine": 0.8307970762252808,
+            "max_abs_err": 4.8046875
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.20551851391792297,
+            "cosine": 0.7814307808876038,
+            "max_abs_err": 4.37359619140625
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.008277319371700287,
+            "cosine": 0.9996575117111206,
+            "max_abs_err": 0.15625
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.0083613321185112,
+            "cosine": 0.9996506571769714,
+            "max_abs_err": 0.1015625
+          }
+        },
+        "rmse_reduction_three_gauge_vs_stock": 16.811596785851552
+      },
+      "layer_14": {
+        "dc_to_ac_norm_ratio": 0.9453364345735182,
+        "mu_k_l2_norm": 15.64297866821289,
+        "sigma_k_l2_norm": 16.54752540588379,
+        "post_rope_max_crest_raw": 8.911434173583984,
+        "fp8_kv_schemes": {
+          "stock_per_tensor_fp8": {
+            "rmse": 0.03778264671564102,
+            "cosine": 0.9981517195701599,
+            "max_abs_err": 0.75
+          },
+          "axis_per_tile64_fp8": {
+            "rmse": 0.0352836512029171,
+            "cosine": 0.9983730912208557,
+            "max_abs_err": 0.6953125
+          },
+          "hadamard_per_tile64_fp8": {
+            "rmse": 0.015182805247604847,
+            "cosine": 0.9996963143348694,
+            "max_abs_err": 0.25
+          },
+          "three_gauge_triad_fp8": {
+            "rmse": 0.01803891360759735,
+            "cosine": 0.9995771646499634,
+            "max_abs_err": 0.3671875
+          },
+          "four_gauge_channel_equilibrated_fp8": {
+            "rmse": 0.016787992790341377,
+            "cosine": 0.9996289014816284,
+            "max_abs_err": 0.33154296875
+          }
+        },
+        "rmse_reduction_three_gauge_vs_stock": 2.0945078809916975
+      }
+    }
+  },
+  "exp3_w4a16_moe_kernel_and_ec_pmst": {
+    "qwen3_30b_a3b_engine_footprint": {
+      "num_layers": 48,
+      "total_experts_across_model": 6144,
+      "active_experts_per_token": 8,
+      "packed_w4a16_vram_gib": 18.102059364318848,
+      "equivalent_bf16_dequant_vram_gib": 56.873046875,
+      "vram_compression_ratio": 3.141799821245921,
+      "load_seconds": 5.135495882481337
+    },
+    "kernel_12_w4a16_grouped_moe_benchmark": {
+      "hw_stats_sm89": {
+        "n_regs": 168,
+        "n_spills": 0,
+        "shared_mem_bytes": 12288
+      },
+      "by_token_batch_m": [
+        {
+          "m_tokens": 1,
+          "unique_active_experts": 8,
+          "num_m16_tiles": 8,
+          "cosine_vs_exact_bf16": 0.9999945759773254,
+          "pytorch_w4a16_unpack_cold_us": 2000.8959770202637,
+          "pytorch_w4a16_unpack_warm_us": 1941.7343139648438,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 340.9920036792755,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 302.2480010986328,
+          "triton_w4a16_grouped_cold_us": 121.85599654912949,
+          "triton_w4a16_grouped_warm_us": 71.02464199066162,
+          "warm_speedup_vs_pytorch_w4a16": 27.338882105454957,
+          "warm_speedup_vs_bf16_gather": 4.25553712947082,
+          "cold_speedup_vs_bf16_gather": 2.7983194371710343
+        },
+        {
+          "m_tokens": 2,
+          "unique_active_experts": 14,
+          "num_m16_tiles": 14,
+          "cosine_vs_exact_bf16": 0.999997079372406,
+          "pytorch_w4a16_unpack_cold_us": 4169.568061828613,
+          "pytorch_w4a16_unpack_warm_us": 4114.777755737305,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 674.8160123825073,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 627.1984100341797,
+          "triton_w4a16_grouped_cold_us": 188.4160041809082,
+          "triton_w4a16_grouped_warm_us": 104.47872161865234,
+          "warm_speedup_vs_pytorch_w4a16": 39.38388307196423,
+          "warm_speedup_vs_bf16_gather": 6.0031210213641,
+          "cold_speedup_vs_bf16_gather": 3.581521725376262
+        },
+        {
+          "m_tokens": 4,
+          "unique_active_experts": 31,
+          "num_m16_tiles": 31,
+          "cosine_vs_exact_bf16": 0.9999947547912598,
+          "pytorch_w4a16_unpack_cold_us": 9401.344299316406,
+          "pytorch_w4a16_unpack_warm_us": 9271.475219726562,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 1462.272047996521,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 1380.2495956420898,
+          "triton_w4a16_grouped_cold_us": 346.1120128631592,
+          "triton_w4a16_grouped_warm_us": 209.78687286376953,
+          "warm_speedup_vs_pytorch_w4a16": 44.19473484285755,
+          "warm_speedup_vs_bf16_gather": 6.579294389589334,
+          "cold_speedup_vs_bf16_gather": 4.22485205266381
+        },
+        {
+          "m_tokens": 8,
+          "unique_active_experts": 50,
+          "num_m16_tiles": 50,
+          "cosine_vs_exact_bf16": 0.9999951124191284,
+          "pytorch_w4a16_unpack_cold_us": 15683.584213256836,
+          "pytorch_w4a16_unpack_warm_us": 15509.426879882812,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 2864.1281127929688,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 2777.2144317626953,
+          "triton_w4a16_grouped_cold_us": 526.3360142707825,
+          "triton_w4a16_grouped_warm_us": 416.58336639404297,
+          "warm_speedup_vs_pytorch_w4a16": 37.2300675711871,
+          "warm_speedup_vs_bf16_gather": 6.66664743674799,
+          "cold_speedup_vs_bf16_gather": 5.441634308002092
+        },
+        {
+          "m_tokens": 16,
+          "unique_active_experts": 71,
+          "num_m16_tiles": 71,
+          "cosine_vs_exact_bf16": 0.9999958276748657,
+          "pytorch_w4a16_unpack_cold_us": 23648.256301879883,
+          "pytorch_w4a16_unpack_warm_us": 23485.311889648438,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 5456.89582824707,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 5372.019195556641,
+          "triton_w4a16_grouped_cold_us": 699.3920207023621,
+          "triton_w4a16_grouped_warm_us": 606.3907241821289,
+          "warm_speedup_vs_pytorch_w4a16": 38.729668764845165,
+          "warm_speedup_vs_bf16_gather": 8.859006217158361,
+          "cold_speedup_vs_bf16_gather": 7.802342129621383
+        },
+        {
+          "m_tokens": 32,
+          "unique_active_experts": 102,
+          "num_m16_tiles": 102,
+          "cosine_vs_exact_bf16": 0.9999956488609314,
+          "pytorch_w4a16_unpack_cold_us": 36799.48806762695,
+          "pytorch_w4a16_unpack_warm_us": 36701.324462890625,
+          "bf16_gather_bmm_3p56x_vram_cold_us": 10907.648086547852,
+          "bf16_gather_bmm_3p56x_vram_warm_us": 10822.694396972656,
+          "triton_w4a16_grouped_cold_us": 946.1759924888611,
+          "triton_w4a16_grouped_warm_us": 872.4479675292969,
+          "warm_speedup_vs_pytorch_w4a16": 42.067063972681204,
+          "warm_speedup_vs_bf16_gather": 12.404974049766732,
+          "cold_speedup_vs_bf16_gather": 11.528138711124889
+        }
+      ]
+    },
+    "real_48layer_expert_union_blowup_curve": [
+      {
+        "m_tokens": 1,
+        "iid_coupon_collector_unique_experts": 8.0,
+        "real_48layer_mean_unique_experts": 8.0,
+        "moe_weight_traffic_amplification_vs_m1": 1.0,
+        "semantic_coalition_overlap_savings_pct": 0.0,
+        "active_moe_weights_per_layer_mib": 20.25,
+        "active_moe_weights_48layers_gib": 0.94921875,
+        "measured_48layer_zerosync_eager_ms": 38.15769567154348,
+        "measured_48layer_full_cudagraph_ms": 11.966190592447917
+      },
+      {
+        "m_tokens": 2,
+        "iid_coupon_collector_unique_experts": 15.5,
+        "real_48layer_mean_unique_experts": 13.270833333333334,
+        "moe_weight_traffic_amplification_vs_m1": 1.6588541666666667,
+        "semantic_coalition_overlap_savings_pct": 29.722222222222218,
+        "active_moe_weights_per_layer_mib": 33.591796875,
+        "active_moe_weights_48layers_gib": 1.574615478515625,
+        "measured_48layer_zerosync_eager_ms": 39.36565387994051,
+        "measured_48layer_full_cudagraph_ms": 15.8130859375
+      },
+      {
+        "m_tokens": 4,
+        "iid_coupon_collector_unique_experts": 29.123046875,
+        "real_48layer_mean_unique_experts": 22.1875,
+        "moe_weight_traffic_amplification_vs_m1": 2.7734375,
+        "semantic_coalition_overlap_savings_pct": 32.83402681460934,
+        "active_moe_weights_per_layer_mib": 56.162109375,
+        "active_moe_weights_48layers_gib": 2.632598876953125,
+        "measured_48layer_zerosync_eager_ms": 39.67500920407474,
+        "measured_48layer_full_cudagraph_ms": 18.897100830078124
+      },
+      {
+        "m_tokens": 8,
+        "iid_coupon_collector_unique_experts": 51.61990734934807,
+        "real_48layer_mean_unique_experts": 35.3125,
+        "moe_weight_traffic_amplification_vs_m1": 4.4140625,
+        "semantic_coalition_overlap_savings_pct": 37.38524068550502,
+        "active_moe_weights_per_layer_mib": 89.384765625,
+        "active_moe_weights_48layers_gib": 4.189910888671875,
+        "measured_48layer_zerosync_eager_ms": 39.82169972732663,
+        "measured_48layer_full_cudagraph_ms": 23.801241048177083
+      },
+      {
+        "m_tokens": 16,
+        "iid_coupon_collector_unique_experts": 82.42251130217052,
+        "real_48layer_mean_unique_experts": 48.479166666666664,
+        "moe_weight_traffic_amplification_vs_m1": 6.059895833333333,
+        "semantic_coalition_overlap_savings_pct": 45.60897508240078,
+        "active_moe_weights_per_layer_mib": 122.712890625,
+        "active_moe_weights_48layers_gib": 5.752166748046875,
+        "measured_48layer_zerosync_eager_ms": 39.585000136867166,
+        "measured_48layer_full_cudagraph_ms": 29.642683919270834
+      },
+      {
+        "m_tokens": 32,
+        "iid_coupon_collector_unique_experts": 111.77103534374396,
+        "real_48layer_mean_unique_experts": 67.10416666666667,
+        "moe_weight_traffic_amplification_vs_m1": 8.388020833333334,
+        "semantic_coalition_overlap_savings_pct": 43.043676425813096,
+        "active_moe_weights_per_layer_mib": 169.857421875,
+        "active_moe_weights_48layers_gib": 7.962066650390625,
+        "measured_48layer_zerosync_eager_ms": 41.269688634201884,
+        "measured_48layer_full_cudagraph_ms": 38.333780924479164
+      }
+    ],
+    "lossy_router_cache_bias_distortion_audit": [
+      {
+        "router_cache_bias_beta": 0.0,
+        "mean_unique_experts_per_layer": 35.270833333333336,
+        "logit_kl_divergence": 0.0013811815297231078,
+        "draft_top1_token_flips_out_of_7": 0
+      },
+      {
+        "router_cache_bias_beta": 1.0,
+        "mean_unique_experts_per_layer": 25.020833333333332,
+        "logit_kl_divergence": 0.055337414145469666,
+        "draft_top1_token_flips_out_of_7": 2
+      },
+      {
+        "router_cache_bias_beta": 2.5,
+        "mean_unique_experts_per_layer": 11.583333333333334,
+        "logit_kl_divergence": 5.44225549697876,
+        "draft_top1_token_flips_out_of_7": 5
+      },
+      {
+        "router_cache_bias_beta": 5.0,
+        "mean_unique_experts_per_layer": 8.0625,
+        "logit_kl_divergence": 5.980258464813232,
+        "draft_top1_token_flips_out_of_7": 6
+      }
+    ],
+    "end_to_end_48layer_qwen3_30b_speculative_moe": {
+      "total_tokens_per_method": 192,
+      "greedy_m1_zerosync_eager_tok_per_sec": 25.007247766943486,
+      "unpruned_pmst_b7_zerosync_eager_tok_per_sec": 35.05762275143583,
+      "ec_pmst_coalition_zerosync_eager_tok_per_sec": 36.323283400787005,
+      "ec_pmst_zerosync_eager_speedup": 1.452510237804015,
+      "greedy_m1_cudagraph_tok_per_sec": 85.34684349664522,
+      "unpruned_pmst_b7_cudagraph_tok_per_sec": 85.22310580127201,
+      "ec_pmst_coalition_cudagraph_tok_per_sec": 89.44397158934127,
+      "unpruned_pmst_cudagraph_overall_speedup": 0.9985501784213252,
+      "ec_pmst_cudagraph_overall_speedup": 1.0480056194797303,
+      "ec_pmst_cudagraph_gain_over_unpruned": 1.0495272467294459,
+      "unpruned_pmst_open_domain_cudagraph_speedup": 0.6504557182457614,
+      "ec_pmst_open_domain_cudagraph_speedup": 0.693817195471332,
+      "ec_pmst_open_domain_gain_over_unpruned": 1.0666632270410565,
+      "unpruned_mean_unique_experts_per_layer": 29.31920212028825,
+      "ec_pmst_mean_unique_experts_per_layer": 29.147001283434214,
+      "per_prompt": [
+        {
+          "prompt_id": 0,
+          "workload_type": "grounded_code_sql",
+          "greedy_m1_eager_ms": 1944.6412324905396,
+          "unpruned_pmst_b7_eager_ms": 772.7567441761494,
+          "ec_pmst_coalition_eager_ms": 646.9253357499838,
+          "greedy_m1_cudagraph_ms": 562.4109578450522,
+          "unpruned_pmst_b7_cudagraph_ms": 261.8136515299479,
+          "ec_pmst_coalition_cudagraph_ms": 262.6936515299479,
+          "unpruned_pmst_cudagraph_speedup": 2.1481345780043104,
+          "ec_pmst_coalition_cudagraph_speedup": 2.140938521237677,
+          "ec_cudagraph_gain_over_unpruned_pmst": 0.9966500903433532,
+          "unpruned_pmst_eager_speedup": 2.516498558111917,
+          "ec_pmst_coalition_eager_speedup": 3.0059747625065683,
+          "unpruned_mean_unique_experts_per_layer": 34.28030303030303,
+          "ec_pmst_mean_unique_experts_per_layer": 33.95454545454545,
+          "unpruned_mean_nodes_verified": 8.0,
+          "ec_mean_nodes_verified": 7.909090909090909,
+          "ec_mean_tokens_per_cycle": 4.363636363636363,
+          "ec_token_match_with_m1": "48/48",
+          "sample_generated_text": "class ShardLeaseRouter:\n    \"\"\"Routes tenant KV lookups across primary and replica storage shards.\"\"\"\n    def __init"
+        },
+        {
+          "prompt_id": 1,
+          "workload_type": "grounded_code_sql",
+          "greedy_m1_eager_ms": 1938.720516860485,
+          "unpruned_pmst_b7_eager_ms": 621.5801071375608,
+          "ec_pmst_coalition_eager_ms": 632.650338113308,
+          "greedy_m1_cudagraph_ms": 562.4109578450522,
+          "unpruned_pmst_b7_cudagraph_ms": 261.8136515299479,
+          "ec_pmst_coalition_cudagraph_ms": 262.6936515299479,
+          "unpruned_pmst_cudagraph_speedup": 2.1481345780043104,
+          "ec_pmst_coalition_cudagraph_speedup": 2.140938521237677,
+          "ec_cudagraph_gain_over_unpruned_pmst": 0.9966500903433532,
+          "unpruned_pmst_eager_speedup": 3.1190195673868795,
+          "ec_pmst_coalition_eager_speedup": 3.0644423942649652,
+          "unpruned_mean_unique_experts_per_layer": 34.4564393939394,
+          "ec_pmst_mean_unique_experts_per_layer": 34.145833333333336,
+          "unpruned_mean_nodes_verified": 8.0,
+          "ec_mean_nodes_verified": 7.909090909090909,
+          "ec_mean_tokens_per_cycle": 4.363636363636363,
+          "ec_token_match_with_m1": "48/48",
+          "sample_generated_text": "SELECT inc.incident_uuid, inc.tenant_org, gw.region_zone, gw.latency_p99_ms\nFROM"
+        },
+        {
+          "prompt_id": 2,
+          "workload_type": "open_domain_reasoning",
+          "greedy_m1_eager_ms": 1900.5061760544777,
+          "unpruned_pmst_b7_eager_ms": 2064.97897580266,
+          "ec_pmst_coalition_eager_ms": 2099.7210927307606,
+          "greedy_m1_cudagraph_ms": 562.4109578450522,
+          "unpruned_pmst_b7_cudagraph_ms": 875.3160085042317,
+          "ec_pmst_coalition_cudagraph_ms": 828.3285712687174,
+          "unpruned_pmst_cudagraph_speedup": 0.6425233314378863,
+          "ec_pmst_coalition_cudagraph_speedup": 0.6789708545047891,
+          "ec_cudagraph_gain_over_unpruned_pmst": 1.0567256024545255,
+          "unpruned_pmst_eager_speedup": 0.9203513441659853,
+          "ec_pmst_coalition_eager_speedup": 0.9051231530863955,
+          "unpruned_mean_unique_experts_per_layer": 23.6890243902439,
+          "ec_pmst_mean_unique_experts_per_layer": 23.44258130081302,
+          "unpruned_mean_nodes_verified": 5.585365853658536,
+          "ec_mean_nodes_verified": 5.487804878048781,
+          "ec_mean_tokens_per_cycle": 1.170731707317073,
+          "ec_token_match_with_m1": "48/48",
+          "sample_generated_text": " In tree-based speculative decoding, multiple candidate tokens are generated in parallel for each decoding step.\n2. Each candidate token requires"
+        },
+        {
+          "prompt_id": 3,
+          "workload_type": "open_domain_reasoning",
+          "greedy_m1_eager_ms": 1893.9062058925629,
+          "unpruned_pmst_b7_eager_ms": 2017.3818189650774,
+          "ec_pmst_coalition_eager_ms": 1906.568992882967,
+          "greedy_m1_cudagraph_ms": 562.4109578450522,
+          "unpruned_pmst_b7_cudagraph_ms": 853.9668375651041,
+          "ec_pmst_coalition_cudagraph_ms": 792.8793247477213,
+          "unpruned_pmst_cudagraph_speedup": 0.6585864147238334,
+          "ec_pmst_coalition_cudagraph_speedup": 0.7093273090756911,
+          "ec_cudagraph_gain_over_unpruned_pmst": 1.0770451579587093,
+          "unpruned_pmst_eager_speedup": 0.938794128155741,
+          "ec_pmst_coalition_eager_speedup": 0.9933583379160822,
+          "unpruned_mean_unique_experts_per_layer": 24.851041666666664,
+          "ec_pmst_mean_unique_experts_per_layer": 25.04504504504505,
+          "unpruned_mean_nodes_verified": 5.7,
+          "ec_mean_nodes_verified": 5.783783783783784,
+          "ec_mean_tokens_per_cycle": 1.2972972972972974,
+          "ec_token_match_with_m1": "7/48",
+          "sample_generated_text": " Explain the mathematical basis for per-tile scaling in reducing quantization error.\n2. Describe how orthogonal Hadamard rotations"
+        }
+      ]
+    }
+  }
+}

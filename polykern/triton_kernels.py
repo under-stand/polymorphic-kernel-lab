@@ -1277,7 +1277,7 @@ def _gqa_fp8_tensorcore_stage1_kernel(
             mask=valid_n[:, None],
             other=zero_fp8,
         )
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.bfloat16))
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.float32).to(tl.bfloat16))
         m_i = m_new
 
     acc = acc * vs
@@ -1834,7 +1834,7 @@ def _gqa_per_tile_fp8_tensorcore_stage1_kernel(
             mask=valid_n[:, None],
             other=zero_fp8,
         )
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.bfloat16)) * vs
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.float32).to(tl.bfloat16)) * vs
         m_i = m_new
 
     bh_ids = b_id * H_Q + hq_ids
@@ -2170,3 +2170,786 @@ def triton_fused_rope_three_gauge_fp8_kv_append(
     if return_hw_stats:
         return res, _extract_kernel_hw_stats(ck)
     return res
+
+
+# ============================================================================
+# 9. 11th Handwritten Triton 3.6 Kernel: Paged + 2D Ancestor-Bitmask FP8 Tree Verify
+# ============================================================================
+
+
+class PagedTreeScratchBuffers:
+    """Fixed-address device workspace for zero-allocation CUDA Graph Paged-Tree FP8 Verification."""
+
+    def __init__(
+        self,
+        max_bkv_pad_gm: int,
+        max_split_k: int,
+        head_dim: int,
+        device: torch.device | str = "cuda",
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.m_part = torch.empty((max_bkv_pad_gm, max_split_k), device=device, dtype=torch.float32)
+        self.l_part = torch.empty((max_bkv_pad_gm, max_split_k), device=device, dtype=torch.float32)
+        self.o_part = torch.empty((max_bkv_pad_gm, max_split_k, head_dim), device=device, dtype=torch.float32)
+        self.out = torch.empty((max_bkv_pad_gm, head_dim), device=device, dtype=out_dtype)
+
+
+@triton.jit
+def _paged_tree_fp8_gqa_stage1_kernel(
+    q_tree_ptr,
+    h_ptr,
+    k_pages_fp8_ptr,
+    v_pages_fp8_ptr,
+    k_pscale_ptr,
+    v_pscale_ptr,
+    page_table_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    num_active_pages,
+    sm_scale,
+    stride_qb,
+    stride_qm,
+    stride_qh,
+    stride_kp_p,
+    stride_kp_h,
+    stride_kp_l,
+    stride_vp_p,
+    stride_vp_h,
+    stride_vp_l,
+    stride_ps_p,
+    stride_pt_b,
+    stride_mp_row,
+    stride_op_row,
+    stride_op_s,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    M_TREE: tl.constexpr,
+    PAD_GM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Packs `GQA_GROUP * M_TREE` tree queries into 1 Tensor-Core tile (`[64, 128]`), reading Paged FP8 KV ONCE."""
+    bkv_id = tl.program_id(0)
+    split_id = tl.program_id(1)
+
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_r = tl.arange(0, PAD_GM)
+    valid_r = offs_r < (GQA_GROUP * M_TREE)
+    m_idx = offs_r // GQA_GROUP
+    g_idx = offs_r % GQA_GROUP
+    hq_ids = hkv_id * GQA_GROUP + g_idx
+    offs_d = tl.arange(0, BLOCK_D)
+
+    q_ptrs = (
+        q_tree_ptr
+        + b_id * stride_qb
+        + m_idx[:, None] * stride_qm
+        + hq_ids[:, None] * stride_qh
+        + offs_d[None, :]
+    )
+    q_raw = tl.load(q_ptrs, mask=valid_r[:, None], other=0.0)
+    h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+    q_rot = tl.dot(q_raw.to(tl.bfloat16), h_mat)
+
+    q_amax = tl.max(tl.abs(q_rot), axis=1)
+    q_scale = tl.maximum(q_amax / 448.0, 1e-8)
+    q_fp8 = (q_rot / q_scale[:, None]).to(tl.float8e4nv)
+    q_sm_vec = q_scale * sm_scale
+
+    pages_per_split = tl.cdiv(num_active_pages, SPLIT_K)
+    start_page = split_id * pages_per_split
+    end_page = tl.minimum(start_page + pages_per_split, num_active_pages)
+
+    m_i = tl.full([PAD_GM], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([PAD_GM], dtype=tl.float32)
+    acc = tl.zeros([PAD_GM, BLOCK_D], dtype=tl.float32)
+    offs_n = tl.arange(0, PAGE_SIZE)
+
+    pt_base = page_table_ptr + b_id * stride_pt_b
+    for log_p in range(start_page, end_page):
+        phys_p = tl.load(pt_base + log_p).to(tl.int64)
+        ks = tl.load(k_pscale_ptr + phys_p * stride_ps_p + hkv_id).to(tl.float32)
+        vs = tl.load(v_pscale_ptr + phys_p * stride_ps_p + hkv_id).to(tl.float32)
+
+        k_base = k_pages_fp8_ptr + phys_p * stride_kp_p + hkv_id * stride_kp_h
+        k_tile = tl.load(k_base + offs_n[:, None] * stride_kp_l + offs_d[None, :])
+        qk = tl.dot(q_fp8, tl.trans(k_tile)) * (q_sm_vec * ks)[:, None]
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        v_base = v_pages_fp8_ptr + phys_p * stride_vp_p + hkv_id * stride_vp_h
+        v_tile = tl.load(v_base + offs_n[:, None] * stride_vp_l + offs_d[None, :])
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile.to(tl.float32).to(tl.bfloat16)) * vs
+        m_i = m_new
+
+    row_ids = bkv_id * PAD_GM + offs_r
+    tl.store(m_part_ptr + row_ids * stride_mp_row + split_id, m_i, mask=valid_r)
+    tl.store(l_part_ptr + row_ids * stride_mp_row + split_id, l_i, mask=valid_r)
+    tl.store(
+        o_part_ptr + row_ids[:, None] * stride_op_row + split_id * stride_op_s + offs_d[None, :],
+        acc,
+        mask=valid_r[:, None],
+    )
+
+
+@triton.jit
+def _paged_tree_fp8_gqa_stage2_kernel(
+    q_tree_ptr,
+    k_tree_ptr,
+    v_tree_ptr,
+    k_mean_ptr,
+    anc_bitmask_ptr,
+    h_ptr,
+    m_part_ptr,
+    l_part_ptr,
+    o_part_ptr,
+    out_ptr,
+    sm_scale,
+    stride_qb,
+    stride_qm,
+    stride_qh,
+    stride_ktb,
+    stride_ktm,
+    stride_kth,
+    stride_vtb,
+    stride_vtm,
+    stride_vth,
+    stride_mb,
+    stride_mh,
+    stride_ab,
+    stride_mp_row,
+    stride_op_row,
+    stride_op_s,
+    stride_ob,
+    stride_om,
+    stride_oh,
+    H_KV: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    M_TREE: tl.constexpr,
+    PAD_GM: tl.constexpr,
+    PAD_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    HAS_PREFIX: tl.constexpr,
+):
+    """Fuses Split-K Paged FP8 prefix reduction + Register-Bitmask 2D Ancestor Tree Suffix + Inverse H_128."""
+    bkv_id = tl.program_id(0)
+    b_id = bkv_id // H_KV
+    hkv_id = bkv_id % H_KV
+
+    offs_r = tl.arange(0, PAD_GM)
+    valid_r = offs_r < (GQA_GROUP * M_TREE)
+    m_idx = offs_r // GQA_GROUP
+    g_idx = offs_r % GQA_GROUP
+    hq_ids = hkv_id * GQA_GROUP + g_idx
+    offs_d = tl.arange(0, BLOCK_D)
+
+    h_mat = tl.load(h_ptr + offs_d[:, None] * BLOCK_D + offs_d[None, :])
+
+    q_ptrs = (
+        q_tree_ptr
+        + b_id * stride_qb
+        + m_idx[:, None] * stride_qm
+        + hq_ids[:, None] * stride_qh
+        + offs_d[None, :]
+    )
+    q_raw = tl.load(q_ptrs, mask=valid_r[:, None], other=0.0)
+    q_rot = tl.dot(q_raw.to(tl.bfloat16), h_mat)
+
+    # Load M_TREE suffix KV, apply Softmax-shift Key DC centering (k - mu_K), and rotate into H_128 basis
+    offs_j = tl.arange(0, PAD_M)
+    valid_j = offs_j < M_TREE
+    mu_vec = tl.load(k_mean_ptr + b_id * stride_mb + hkv_id * stride_mh + offs_d).to(tl.float32)
+
+    kt_ptrs = k_tree_ptr + b_id * stride_ktb + offs_j[:, None] * stride_ktm + hkv_id * stride_kth + offs_d[None, :]
+    vt_ptrs = v_tree_ptr + b_id * stride_vtb + offs_j[:, None] * stride_vtm + hkv_id * stride_vth + offs_d[None, :]
+    kt_raw = tl.load(kt_ptrs, mask=valid_j[:, None], other=0.0).to(tl.float32)
+    vt_raw = tl.load(vt_ptrs, mask=valid_j[:, None], other=0.0)
+
+    kt_c = tl.where(valid_j[:, None], kt_raw - mu_vec[None, :], 0.0)
+    kt_rot = tl.dot(kt_c.to(tl.bfloat16), h_mat)
+    vt_rot = tl.dot(vt_raw.to(tl.bfloat16), h_mat)
+
+    # Evaluate exact 2D ancestor tree mask from 1 int32 bitmask register per row!
+    qk_tree = tl.dot(q_rot.to(tl.bfloat16), tl.trans(kt_rot.to(tl.bfloat16))) * sm_scale
+    anc_bits = tl.load(anc_bitmask_ptr + b_id * stride_ab + m_idx, mask=valid_r, other=0)
+    allow = (((anc_bits[:, None] >> offs_j[None, :]) & 1) != 0) & valid_j[None, :] & valid_r[:, None]
+    qk_tree = tl.where(allow, qk_tree, -float("inf"))
+
+    m_tree = tl.max(qk_tree, axis=1)
+    m_safe = tl.where(valid_r, m_tree, 0.0)
+    p_tree = tl.where(allow, tl.exp(qk_tree - m_safe[:, None]), 0.0)
+    l_tree = tl.sum(p_tree, axis=1)
+    acc_tree = tl.dot(p_tree.to(tl.bfloat16), vt_rot.to(tl.bfloat16))
+
+    if HAS_PREFIX:
+        row_ids = bkv_id * PAD_GM + offs_r
+        offs_s = tl.arange(0, SPLIT_K)
+        m_s = tl.load(
+            m_part_ptr + row_ids[:, None] * stride_mp_row + offs_s[None, :],
+            mask=valid_r[:, None],
+            other=-float("inf"),
+        )
+        l_s = tl.load(
+            l_part_ptr + row_ids[:, None] * stride_mp_row + offs_s[None, :],
+            mask=valid_r[:, None],
+            other=0.0,
+        )
+        m_pref = tl.max(m_s, axis=1)
+        m_global = tl.maximum(m_safe, m_pref)
+
+        w_tree = tl.exp(m_safe - m_global)
+        numer = acc_tree * w_tree[:, None]
+        denom = l_tree * w_tree
+
+        for s_idx in range(SPLIT_K):
+            ms_c = tl.load(m_part_ptr + row_ids * stride_mp_row + s_idx, mask=valid_r, other=-float("inf"))
+            ls_c = tl.load(l_part_ptr + row_ids * stride_mp_row + s_idx, mask=valid_r, other=0.0)
+            ws_c = tl.where(ls_c > 0.0, tl.exp(ms_c - m_global), 0.0)
+            o_c = tl.load(
+                o_part_ptr + row_ids[:, None] * stride_op_row + s_idx * stride_op_s + offs_d[None, :],
+                mask=valid_r[:, None],
+                other=0.0,
+            )
+            numer += ws_c[:, None] * o_c
+            denom += ws_c * ls_c
+        out_rot = numer / tl.maximum(denom[:, None], 1e-12)
+    else:
+        out_rot = acc_tree / tl.maximum(l_tree[:, None], 1e-12)
+
+    out_orig = tl.dot(out_rot.to(tl.bfloat16), h_mat)
+    out_ptrs = (
+        out_ptr
+        + b_id * stride_ob
+        + m_idx[:, None] * stride_om
+        + hq_ids[:, None] * stride_oh
+        + offs_d[None, :]
+    )
+    tl.store(out_ptrs, out_orig, mask=valid_r[:, None])
+
+
+def triton_paged_tree_fp8_gqa_verify(
+    q_tree: torch.Tensor,
+    k_pages_fp8: torch.Tensor,
+    v_pages_fp8: torch.Tensor,
+    k_page_scale: torch.Tensor,
+    v_page_scale: torch.Tensor,
+    page_table: torch.Tensor,
+    num_active_pages: int,
+    k_tree: torch.Tensor,
+    v_tree: torch.Tensor,
+    k_mean: torch.Tensor,
+    anc_bitmask: torch.Tensor,
+    h_mat: torch.Tensor,
+    scratch: PagedTreeScratchBuffers,
+    out_buf: Optional[torch.Tensor] = None,
+    split_k: int = 16,
+    num_warps: int = 4,
+    num_stages: int = 2,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """Single-read Paged Three-Gauge `FP8` + Register-Bitmask 2D Ancestor Tree Verification (`M_tree <= 31`)."""
+    bsz, m_tree, h_q, dim = q_tree.shape
+    h_kv = k_pages_fp8.shape[1]
+    page_size = k_pages_fp8.shape[2]
+    group = h_q // h_kv
+    pad_gm = max(16, triton.next_power_of_2(group * m_tree))
+    pad_m = max(16, triton.next_power_of_2(m_tree))
+    eff_warps = max(num_warps, 8) if pad_gm >= 64 else num_warps
+    sm_scale = 1.0 / math.sqrt(dim)
+
+    mu_3d = k_mean.view(bsz, h_kv, dim) if k_mean.shape[0] == bsz else k_mean.view(1, h_kv, dim).expand(bsz, -1, -1)
+    anc_2d = anc_bitmask.view(1, m_tree).expand(bsz, -1) if anc_bitmask.ndim == 1 else anc_bitmask
+
+    if out_buf is None:
+        out_buf = torch.empty_like(q_tree)
+
+    has_prefix = num_active_pages > 0
+    hw_stats = {"n_regs": 0, "n_spills": 0, "shared_mem_bytes": 0}
+    if has_prefix:
+        ck1 = _paged_tree_fp8_gqa_stage1_kernel[(bsz * h_kv, split_k)](
+            q_tree,
+            h_mat,
+            k_pages_fp8,
+            v_pages_fp8,
+            k_page_scale,
+            v_page_scale,
+            page_table,
+            scratch.m_part,
+            scratch.l_part,
+            scratch.o_part,
+            num_active_pages,
+            sm_scale,
+            q_tree.stride(0),
+            q_tree.stride(1),
+            q_tree.stride(2),
+            k_pages_fp8.stride(0),
+            k_pages_fp8.stride(1),
+            k_pages_fp8.stride(2),
+            v_pages_fp8.stride(0),
+            v_pages_fp8.stride(1),
+            v_pages_fp8.stride(2),
+            k_page_scale.stride(0),
+            page_table.stride(0),
+            scratch.m_part.stride(0),
+            scratch.o_part.stride(0),
+            scratch.o_part.stride(1),
+            H_KV=h_kv,
+            GQA_GROUP=group,
+            M_TREE=m_tree,
+            PAD_GM=pad_gm,
+            PAGE_SIZE=page_size,
+            BLOCK_D=dim,
+            SPLIT_K=split_k,
+            num_warps=eff_warps,
+            num_stages=num_stages,
+        )
+        hw_stats = _extract_kernel_hw_stats(ck1)
+
+    ck2 = _paged_tree_fp8_gqa_stage2_kernel[(bsz * h_kv,)](
+        q_tree,
+        k_tree,
+        v_tree,
+        mu_3d,
+        anc_2d,
+        h_mat,
+        scratch.m_part,
+        scratch.l_part,
+        scratch.o_part,
+        out_buf,
+        sm_scale,
+        q_tree.stride(0),
+        q_tree.stride(1),
+        q_tree.stride(2),
+        k_tree.stride(0),
+        k_tree.stride(1),
+        k_tree.stride(2),
+        v_tree.stride(0),
+        v_tree.stride(1),
+        v_tree.stride(2),
+        mu_3d.stride(0),
+        mu_3d.stride(1),
+        anc_2d.stride(0),
+        scratch.m_part.stride(0),
+        scratch.o_part.stride(0),
+        scratch.o_part.stride(1),
+        out_buf.stride(0),
+        out_buf.stride(1),
+        out_buf.stride(2),
+        H_KV=h_kv,
+        GQA_GROUP=group,
+        M_TREE=m_tree,
+        PAD_GM=pad_gm,
+        PAD_M=pad_m,
+        BLOCK_D=dim,
+        SPLIT_K=split_k,
+        HAS_PREFIX=has_prefix,
+        num_warps=eff_warps,
+    )
+    if not has_prefix:
+        hw_stats = _extract_kernel_hw_stats(ck2)
+    if return_hw_stats:
+        return out_buf, hw_stats
+    return out_buf
+
+
+# ============================================================================
+# 10. 12th Handwritten Triton 3.6 Kernel: Token-Coalesced W4A16 Group-32 MoE GEMM
+# ============================================================================
+
+
+def align_moe_tokens_to_blocks_torch(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    block_m: int = 16,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Group `(M, top_k)` routed pairs by expert into `BLOCK_M=16` Tensor-Core tiles.
+
+    Each active expert's packed INT4 weights are loaded strictly ONCE per tile rather than per token!
+    Returns `(sorted_pair_ids [T * block_m], expert_block_ids [T], sorted_weights [T * block_m])`
+    where `sorted_pair_ids == -1` marks padded rows within partially filled expert tiles.
+    """
+    device = topk_ids.device
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1).float()
+    num_pairs = int(flat_ids.numel())
+
+    # Fast GPU argsort + unique_consecutive avoids 128-bucket Python scanning
+    order = torch.argsort(flat_ids)
+    sorted_e = flat_ids[order]
+    sorted_p = order.to(torch.int32)
+    sorted_rw = flat_w[order]
+
+    uniq_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
+    e_list = uniq_e.cpu().tolist()
+    c_list = counts.cpu().tolist()
+    p_list = sorted_p.cpu().tolist()
+    w_list = sorted_rw.cpu().tolist()
+
+    out_pairs: List[int] = []
+    out_w: List[float] = []
+    block_experts: List[int] = []
+    cursor = 0
+    for eid, cnt in zip(e_list, c_list):
+        n_blks = (cnt + block_m - 1) // block_m
+        cap = n_blks * block_m
+        block_experts.extend([int(eid)] * n_blks)
+        out_pairs.extend(p_list[cursor : cursor + cnt])
+        out_w.extend(w_list[cursor : cursor + cnt])
+        pad = cap - cnt
+        if pad > 0:
+            out_pairs.extend([-1] * pad)
+            out_w.extend([0.0] * pad)
+        cursor += cnt
+
+    return (
+        torch.tensor(out_pairs, device=device, dtype=torch.int32),
+        torch.tensor(block_experts, device=device, dtype=torch.int32),
+        torch.tensor(out_w, device=device, dtype=torch.float32),
+    )
+
+
+class MoEDispatchScratchBuffers:
+    """Zero-allocation device workspace for zero-`.cpu()`-sync GPU MoE block packing & SwiGLU."""
+
+    def __init__(
+        self,
+        max_tokens: int = 32,
+        top_k: int = 8,
+        num_experts: int = 128,
+        block_m: int = 16,
+        moe_inter: int = 768,
+        hidden_size: int = 2048,
+        device: torch.device | str = "cuda",
+    ) -> None:
+        max_pairs = max_tokens * top_k
+        max_blocks = min(num_experts, max_pairs) + (max_pairs // block_m) + 2
+        self.max_blocks = max_blocks
+        self.block_m = block_m
+        self.sorted_pair_ids = torch.empty((max_blocks * block_m,), device=device, dtype=torch.int32)
+        self.expert_block_ids = torch.empty((max_blocks,), device=device, dtype=torch.int32)
+        self.sorted_weights = torch.empty((max_blocks * block_m,), device=device, dtype=torch.float32)
+        self.num_valid_blocks = torch.empty((1,), device=device, dtype=torch.int32)
+        self.inter_buf = torch.empty((max_pairs, 2 * moe_inter), device=device, dtype=torch.bfloat16)
+        self.act_buf = torch.empty((max_pairs, moe_inter), device=device, dtype=torch.bfloat16)
+        self.out_f32_buf = torch.empty((max_tokens, hidden_size), device=device, dtype=torch.float32)
+
+
+@triton.jit
+def _pack_moe_expert_blocks_kernel(
+    topk_ids_ptr,
+    topk_weights_ptr,
+    sorted_pair_ids_ptr,
+    expert_block_ids_ptr,
+    sorted_weights_ptr,
+    num_valid_blocks_ptr,
+    num_pairs,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Single-CTA (`128` threads = `128` experts) zero-CPU-sync GPU MoE tile packer (`CUDAGraph`-safe)."""
+    offs_e = tl.arange(0, NUM_EXPERTS)
+    counts = tl.zeros([NUM_EXPERTS], dtype=tl.int32)
+    for p_idx in range(0, num_pairs):
+        eid = tl.load(topk_ids_ptr + p_idx)
+        counts += tl.where(offs_e == eid, 1, 0)
+
+    n_blks = (counts + BLOCK_M - 1) // BLOCK_M
+    incl_blks = tl.cumsum(n_blks, axis=0)
+    start_blk = incl_blks - n_blks
+    tot_blks = tl.sum(n_blks, axis=0)
+    tl.store(num_valid_blocks_ptr, tot_blks)
+
+    tot_slots = tot_blks * BLOCK_M
+    for base_s in range(0, tot_slots, NUM_EXPERTS):
+        s_idx = base_s + offs_e
+        m_s = s_idx < tot_slots
+        tl.store(sorted_pair_ids_ptr + s_idx, -1, mask=m_s)
+        tl.store(sorted_weights_ptr + s_idx, 0.0, mask=m_s)
+
+    max_b_per_e = tl.cdiv(num_pairs, BLOCK_M)
+    for kb in range(0, max_b_per_e):
+        act_e = kb < n_blks
+        tl.store(expert_block_ids_ptr + start_blk + kb, offs_e, mask=act_e)
+
+    running = tl.zeros([NUM_EXPERTS], dtype=tl.int32)
+    for p_idx in range(0, num_pairs):
+        eid = tl.load(topk_ids_ptr + p_idx)
+        w_val = tl.load(topk_weights_ptr + p_idx).to(tl.float32)
+        is_e = offs_e == eid
+        slot = tl.sum(tl.where(is_e, start_blk * BLOCK_M + running, 0), axis=0)
+        tl.store(sorted_pair_ids_ptr + slot, p_idx)
+        tl.store(sorted_weights_ptr + slot, w_val)
+        running += tl.where(is_e, 1, 0)
+
+
+@triton.jit
+def _fused_w4a16_grouped_moe_gemm_kernel(
+    x_ptr,
+    w_packed_ptr,
+    w_scale_ptr,
+    sorted_pair_ids_ptr,
+    expert_block_ids_ptr,
+    sorted_weights_ptr,
+    num_valid_blocks_ptr,
+    out_ptr,
+    n_out,
+    k_in,
+    stride_xm,
+    stride_we,
+    stride_wn,
+    stride_wk,
+    stride_se,
+    stride_sn,
+    stride_sk,
+    stride_om,
+    TOP_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    INPUT_IS_TOKEN: tl.constexpr,
+    ACCUMULATE_TO_TOKEN: tl.constexpr,
+    CHECK_VALID_BLOCKS: tl.constexpr,
+):
+    """In-register `compressed-tensors` offset-binary (`+8`) INT4 Group-32 Tensor-Core Grouped MoE GEMM."""
+    m_blk = tl.program_id(0)
+    if CHECK_VALID_BLOCKS:
+        n_valid = tl.load(num_valid_blocks_ptr)
+        if m_blk >= n_valid:
+            return
+    n_blk = tl.program_id(1)
+
+    expert_id = tl.load(expert_block_ids_ptr + m_blk).to(tl.int64)
+    offs_m = m_blk * BLOCK_M + tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + offs_m)
+    valid_m = pair_ids >= 0
+    safe_pair = tl.where(valid_m, pair_ids, 0).to(tl.int64)
+
+    if INPUT_IS_TOKEN:
+        in_rows = safe_pair // TOP_K
+    else:
+        in_rows = safe_pair
+
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < n_out
+
+    w_ebase = w_packed_ptr + expert_id * stride_we
+    s_ebase = w_scale_ptr + expert_id * stride_se
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    offs_w = tl.arange(0, 8)
+    offs_g = tl.arange(0, 2)
+    shifts = (tl.arange(0, 8) * 4)[None, None, :]
+
+    # Each k_step processes BLOCK_K = 64 input dims = 8 packed int32 words = 2 Group-32 scales!
+    num_k_steps = tl.cdiv(k_in, 64)
+    for ks in range(0, num_k_steps):
+        k_off = ks * 64
+        offs_k = k_off + tl.arange(0, 64)
+
+        x_tile = tl.load(
+            x_ptr + in_rows[:, None] * stride_xm + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+
+        w_word_cols = ks * 8 + offs_w
+        w_i32 = tl.load(
+            w_ebase + offs_n[:, None] * stride_wn + w_word_cols[None, :] * stride_wk,
+            mask=valid_n[:, None],
+            other=0,
+        )
+        # Bit-exact offset-binary (+8) signed INT4 unpack in registers: [BLOCK_N, 8, 8] -> [BLOCK_N, 64]
+        w_unp = (((w_i32[:, :, None] >> shifts) & 0xF) - 8).to(tl.bfloat16)
+        w_nibs = tl.reshape(w_unp, [BLOCK_N, 64])
+
+        s_grp_cols = ks * 2 + offs_g
+        s_tile = tl.load(
+            s_ebase + offs_n[:, None] * stride_sn + s_grp_cols[None, :] * stride_sk,
+            mask=valid_n[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        s_exp = tl.reshape(tl.broadcast_to(s_tile[:, :, None], [BLOCK_N, 2, 32]), [BLOCK_N, 64])
+
+        w_deq = w_nibs * s_exp
+        acc += tl.dot(x_tile, tl.trans(w_deq))
+
+    if ACCUMULATE_TO_TOKEN:
+        rw = tl.load(sorted_weights_ptr + offs_m, mask=valid_m, other=0.0)
+        weighted = acc * rw[:, None]
+        tok_rows = safe_pair // TOP_K
+        tl.atomic_add(
+            out_ptr + tok_rows[:, None] * stride_om + offs_n[None, :],
+            weighted,
+            mask=valid_m[:, None] & valid_n[None, :],
+        )
+    else:
+        tl.store(
+            out_ptr + safe_pair[:, None] * stride_om + offs_n[None, :],
+            acc.to(tl.bfloat16),
+            mask=valid_m[:, None] & valid_n[None, :],
+        )
+
+
+def triton_fused_w4a16_grouped_moe_swiglu(
+    x: torch.Tensor,
+    gate_up_packed: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scale: torch.Tensor,
+    sorted_pair_ids: torch.Tensor,
+    expert_block_ids: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    top_k: int = 8,
+    inter_buf: Optional[torch.Tensor] = None,
+    act_buf: Optional[torch.Tensor] = None,
+    out_f32_buf: Optional[torch.Tensor] = None,
+    num_valid_blocks: Optional[torch.Tensor] = None,
+    grid_m_blocks: Optional[int] = None,
+    block_m: int = 16,
+    block_n: int = 64,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """CUDA-Graph-safe Token-Coalesced W4A16 Group-32 Sparse MoE Layer (`Gate+Up -> SwiGLU -> Down`)."""
+    m_tok, hidden = x.shape
+    num_pairs = m_tok * top_k
+    two_inter = gate_up_packed.shape[1]
+    inter = two_inter // 2
+    num_m_blocks = int(grid_m_blocks) if grid_m_blocks is not None else int(expert_block_ids.shape[0])
+    check_valid = num_valid_blocks is not None
+    dummy_valid = num_valid_blocks if check_valid else expert_block_ids
+
+    if inter_buf is None:
+        inter_buf = torch.empty((num_pairs, two_inter), device=x.device, dtype=torch.bfloat16)
+    else:
+        inter_buf = inter_buf[:num_pairs]
+    if out_f32_buf is None:
+        out_f32_buf = torch.zeros((m_tok, hidden), device=x.device, dtype=torch.float32)
+    else:
+        out_f32_buf = out_f32_buf[:m_tok]
+        out_f32_buf.zero_()
+
+    ck_gu = _fused_w4a16_grouped_moe_gemm_kernel[(num_m_blocks, triton.cdiv(two_inter, block_n))](
+        x,
+        gate_up_packed,
+        gate_up_scale,
+        sorted_pair_ids,
+        expert_block_ids,
+        sorted_weights,
+        dummy_valid,
+        inter_buf,
+        two_inter,
+        hidden,
+        x.stride(0),
+        gate_up_packed.stride(0),
+        gate_up_packed.stride(1),
+        gate_up_packed.stride(2),
+        gate_up_scale.stride(0),
+        gate_up_scale.stride(1),
+        gate_up_scale.stride(2),
+        inter_buf.stride(0),
+        TOP_K=top_k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        INPUT_IS_TOKEN=True,
+        ACCUMULATE_TO_TOKEN=False,
+        CHECK_VALID_BLOCKS=check_valid,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    gate_part = inter_buf[:, :inter]
+    up_part = inter_buf[:, inter:]
+    if act_buf is None:
+        act_buf = (torch.nn.functional.silu(gate_part.float()) * up_part.float()).to(torch.bfloat16)
+    else:
+        act_buf = act_buf[:num_pairs]
+        torch.mul(torch.nn.functional.silu(gate_part), up_part, out=act_buf)
+
+    _fused_w4a16_grouped_moe_gemm_kernel[(num_m_blocks, triton.cdiv(hidden, block_n))](
+        act_buf,
+        down_packed,
+        down_scale,
+        sorted_pair_ids,
+        expert_block_ids,
+        sorted_weights,
+        dummy_valid,
+        out_f32_buf,
+        hidden,
+        inter,
+        act_buf.stride(0),
+        down_packed.stride(0),
+        down_packed.stride(1),
+        down_packed.stride(2),
+        down_scale.stride(0),
+        down_scale.stride(1),
+        down_scale.stride(2),
+        out_f32_buf.stride(0),
+        TOP_K=top_k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        INPUT_IS_TOKEN=False,
+        ACCUMULATE_TO_TOKEN=True,
+        CHECK_VALID_BLOCKS=check_valid,
+        num_warps=4,
+        num_stages=2,
+    )
+    out_bf16 = out_f32_buf.to(x.dtype)
+    if return_hw_stats:
+        return out_bf16, _extract_kernel_hw_stats(ck_gu)
+    return out_bf16
+
+
+def triton_fused_w4a16_grouped_moe_swiglu_zerosync(
+    x: torch.Tensor,
+    topk_ids_i32: torch.Tensor,
+    topk_weights_f32: torch.Tensor,
+    gate_up_packed: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scale: torch.Tensor,
+    moe_scratch: MoEDispatchScratchBuffers,
+    top_k: int = 8,
+    num_experts: int = 128,
+) -> torch.Tensor:
+    """100% GPU-native, zero-`.cpu()`-sync W4A16 Sparse MoE dispatch + SwiGLU (`CUDAGraph`-capturable)."""
+    m_tok = int(x.shape[0])
+    num_pairs = m_tok * top_k
+    max_grid_blks = min(num_experts, num_pairs) + (num_pairs // moe_scratch.block_m)
+
+    _pack_moe_expert_blocks_kernel[(1,)](
+        topk_ids_i32.reshape(-1),
+        topk_weights_f32.reshape(-1),
+        moe_scratch.sorted_pair_ids,
+        moe_scratch.expert_block_ids,
+        moe_scratch.sorted_weights,
+        moe_scratch.num_valid_blocks,
+        num_pairs,
+        NUM_EXPERTS=num_experts,
+        BLOCK_M=moe_scratch.block_m,
+        num_warps=4,
+    )
+    return triton_fused_w4a16_grouped_moe_swiglu(
+        x,
+        gate_up_packed,
+        gate_up_scale,
+        down_packed,
+        down_scale,
+        moe_scratch.sorted_pair_ids,
+        moe_scratch.expert_block_ids,
+        moe_scratch.sorted_weights,
+        top_k=top_k,
+        inter_buf=moe_scratch.inter_buf,
+        act_buf=moe_scratch.act_buf,
+        out_f32_buf=moe_scratch.out_f32_buf,
+        num_valid_blocks=moe_scratch.num_valid_blocks,
+        grid_m_blocks=max_grid_blks,
+        block_m=moe_scratch.block_m,
+    )
