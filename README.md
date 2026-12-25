@@ -1,6 +1,6 @@
 # Polymorphic Kernel Lab
 
-First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** investigating two frontier LLM inference questions on real **NVIDIA L20 (`Ada sm_89`, 92 SMs, 96 MiB L2 Cache)** silicon:
+First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`15` handwritten kernel families, `36/36` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
 
 1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
    * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
@@ -23,6 +23,9 @@ First-principles **OpenAI Triton 3.6 GPU kernels** and a **Tiered Persistent Hot
    * **11th Handwritten Triton Kernel (`triton_paged_tree_fp8_gqa_verify`)**: Packs `GQA * M_tree = 64` tree queries into 1 `[64, 128]` native `FP8` Tensor-Core tile (`100%` MMA row utilization — verifying `8` tree nodes in `1.18x` the latency of `1` token!), streams scrambled Paged `FP8` KV strictly ONCE, and evaluates heterogeneous 2D prefix-trie masks from 1 `int32` bitmask register (`0` HBM mask bytes), beating C++ **`FlashInfer 0.6.11` `BatchPrefill(custom_mask)` by `1.68x` (Dense FP8) and `10.88x` (`Ark-FP8` `<96 MiB` L2, `135.2 vs 1,470.8 µs`, `43.0x` vs `8x FlashInfer FP8`)** at `128K`.
    * **Cross-Generation `Qwen3-30B-A3B` `QK-Norm` Beacon Migration & Cauchy-Schwarz Four-Gauge Quartet**: Proves across **all `48/48` layers** of real `Qwen3-30B-A3B` that removing QKV biases causes attention beacons to migrate into multiplicative `k_norm.weight` spikes (`34.50` / `7.99x` crest in Layer 3 at `2.22M`-token wavelength RoPE pair `j=53`); derives the closed-form Cauchy-Schwarz optimal channel gauge $s_d^* = \sqrt{\sigma_{K,d}/\sigma_{Q,d}}$ slashing Layer-3 `FP8` RMSE by **`4.46x` over Three-Gauge (`cos: 0.9772 -> 0.9989`)** and winning across all audited layers (up to **`4.00x`** vs stock `FP8` on Layer 36).
    * **12th & 13th Handwritten Triton Kernels (`W4A16` Grouped MoE + Zero-Sync Single-CTA Packer) & `48`-Layer `30.5B` `CUDA Graph` (`EC-PMST`)**: Compresses `6,144` experts (`56.9 -> 18.1 GiB` VRAM) with **`4.26x–12.40x`** speedup over `BF16` Gather (`27.3x–44.2x` vs PyTorch `W4A16`), captures **all `48` layers of `30.5B` `Qwen3-30B-A3B` into 1 `torch.cuda.CUDAGraph()`** (`11.97 ms/step = 83.6 tok/s` greedy, up to **`182.7 tok/s` [`2.15x`] on grounded Code/SQL**), exposes the `4.41x` (`8 -> 35.3` experts/layer) MoE Expert-Union Wall, and restores net gain via lossless **`EC-PMST`** (`89.4 tok/s` CG / `1.45x` zero-sync eager) without the `3,940x` KL collapse of lossy router biasing.
+8. **Cross-Silicon `Ada (sm_89)` vs `Blackwell (sm_120)` Roofline Triad, `Qwen3.5-9B` Zero-Clone `Gated DeltaNet` Tree Verification, Three-Generation Sink Elimination & Native `MTP` `CUDA Graph` Engine ([`QWEN35_DELTANET_MTP_AND_BLACKWELL_V07.md`](results/blackwell-and-qwen35/QWEN35_DELTANET_MTP_AND_BLACKWELL_V07.md))**:
+   * **Controlled `96.0 MiB`-L2 Architectural Triad (`L20 92SM Ada` $\to$ `RTX 5880 110SM Ada` $\to$ `RTX PRO 5000 110SM Blackwell sm_120`) & 14th/15th Triton Kernels**: All **`36/36`** GPU+CPU unit tests pass with `0` spills on `Ada` and native **`Blackwell sm_120` (`PyTorch 2.14+cu132`, `Triton 3.9.0`)**. Isolates the exact **`1.400x–1.412x` GDDR7-vs-GDDR6 cold bandwidth scaling** at identical `110` SMs (`W4A16` MoE `119.4 -> 85.3 µs`). Our **14th Triton kernel** (`triton_gated_deltanet_recurrent_step`) hits **`1,997.3 GB/s`** Blackwell L2 R+W bandwidth (`7.63x` vs PyTorch) and switches polymorphically at $B \ge 4$ (`192 MiB > 96 MiB` L2) to decay-safe **Per-Column `FP8 E4M3FN` state (`48.0 -> 12.38 MiB/seq`, `3.88x`, keeping $B \le 7$ in L2)** for **`1.86x–1.91x` Ada speedup** with **`32/32` (`100%`) Top-1 match (`median KL = 7.4e-5`)**. Our **15th Triton kernel** (`triton_gated_deltanet_tree_verify`) uses the `1-int32` DFS parent identity `(anc[i] & ~(1 << i)) == anc[i - 1]` to verify `M_tree = 8` trees with **`0` branch state-clone bytes** (eliminating `384 MiB` L2 thrash: **`11.39x–17.41x` cold / `2.02x–2.40x` warm `CUDA Graph` speedup**).
+   * **Three-Generation Attention-Sink Elimination & `32`-Layer `Qwen3.5-9B` + Official `15`-Tensor `MTP` `CUDA Graph` (`Hybrid-MTP-PMST`)**: Audits all `8` full-attention layers + `MTP` layer of `Qwen3.5-9B`, proving Sigmoid output gating $\mathbf{o}\odot\sigma(\mathbf{g})$ (`94.95%` Layer-3 channel shutoff `< 0.15`) + `25%` Partial-RoPE (`68.7%` Key DC in `192` `NoPE` dims) collapses `Qwen3`'s `34.50` `k_norm` spike by **`11.81x` (`max = 2.92`, `L3 = 2.17`)**. Shaves `MTP`'s `248,320`-vocab `1.90 GiB` `lm_head` (`83.7%` of draft bytes) to a `64.0 MiB < 96 MiB` L2 shortlist (**`3.58x–3.91x` faster `MTP` step**), accelerating `32`-layer `CUDA Graph` lossless decoding across all 3 GPUs (**`L20`: `41.8 -> 76.1 tok/s` [`1.82x`, `192/192`]; `RTX 5880`: `44.1 -> 83.6 tok/s` [`1.90x`, up to `89.6 tok/s` / `2.03x`, `192/192`]; `Blackwell RTX PRO 5000`: `64.2 -> 118.6 tok/s` [`1.85x`, up to `127.5 tok/s` / `1.99x`]**, `66.7%–94.4%` pretrained `MTP` Step-1 hit rate).
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -51,7 +54,7 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 13 handwritten Triton kernels (BF16, Native sm_89 FP8, Paged-Tree Bitmask & W4A16 MoE)
+    triton_kernels.py      # 15 handwritten Triton kernels (BF16, FP8, Paged-Tree Bitmask, W4A16 MoE & Zero-Clone DeltaNet)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
@@ -63,7 +66,12 @@ polymorphic-kernel-lab/
     qwen_v05_l20_study.py  # FlashInfer 0.6.11 head-to-head, 10th fused FP8 write kernel, PMST & 28L CUDA-Graph crossover
     moe_and_paged_tree.py  # 1-int32 tree bitmask, W4A16-G32 MoE codec, Cauchy-Schwarz 4-Gauge & EC-PMST coalition pruning
     qwen3_moe_v06_l20_study.py # Real 48L Qwen3-30B-A3B (6,144 experts) CUDA-Graph MoE, QK-Norm beacons & Paged-Tree FP8
+    deltanet_mtp_and_blackwell.py # Gated DeltaNet FP8 state, Zero-Clone tree walk, Output-Gate sink audit & Blackwell roofline
+    qwen35_blackwell_v07_study.py # 3-GPU (L20 / RTX 5880 / Blackwell 5000) Roofline triad & 32L Qwen3.5-9B + MTP CUDA Graph
   results/
+    blackwell-and-qwen35/
+      qwen35_blackwell_v07.json # Full 3-GPU (Blackwell sm_120 + Ada 5880 + Ada L20) & 32L Qwen3.5-9B + MTP telemetry
+      QWEN35_DELTANET_MTP_AND_BLACKWELL_V07.md # Cross-silicon Roofline, Zero-Clone DeltaNet, 3-Gen Sink & MTP report
     l20-sm89/
       benchmark_l20.json   # Full persisted NVIDIA L20 (sm_89) telemetry, register counts & latencies
       EXPERIMENT.md        # First-principles hardware analysis of the L20 measurements
@@ -84,6 +92,7 @@ polymorphic-kernel-lab/
     test_fp8_and_eagle.py  # Hadamard involution, E4M3FN cancellation duality, Three-Gauge Triad & sm_89 FP8 kernel parity
     test_pmst_and_flashinfer.py # Prefix-trie multiplexing, 2D ancestor mask, lossless hedge rescue & 10th fused kernel parity
     test_moe_and_paged_tree.py # 1-int32 bitmask, W4A16-G32 roundtrip, Cauchy-Schwarz 4-Gauge & 11th-13th GPU kernel parity
+    test_deltanet_mtp_and_blackwell.py # Zero-Clone DeltaNet tree walk, FP8 col state, Output-Gate audit & 14th-15th GPU parity
 ```
 
 ## Quick Start

@@ -1,5 +1,20 @@
 """Polymorphic Kernel Lab: Selective-Softmax Triton Kernels & Persistent Hot-Reload Harness."""
 
+from polykern.deltanet_mtp_and_blackwell import (
+    CrossSiliconRooflineReport,
+    HybridRecurrentL2Report,
+    OutputGatedAttentionAuditReport,
+    analyze_cross_silicon_roofline_shift,
+    analyze_hybrid_recurrent_l2_capacity,
+    audit_output_gated_partial_rope_attention_np,
+    dequantize_deltanet_state_fp8_np,
+    l2norm_np,
+    quantize_deltanet_state_fp8_np,
+    reference_causal_conv1d_tree_np,
+    reference_gated_deltanet_recurrent_step_np,
+    reference_gated_deltanet_tree_cloned_np,
+    reference_gated_deltanet_tree_verify_np,
+)
 from polykern.fp8_and_eagle import (
     CrestFactorReport,
     L2PhaseTransitionPoint,
@@ -109,4 +124,17 @@ __all__ = [
     "reference_paged_tree_fp8_gqa_verify_np",
     "reference_w4a16_grouped_moe_swiglu_np",
     "unpack_dequant_int4_symmetric_group32_np",
+    "CrossSiliconRooflineReport",
+    "HybridRecurrentL2Report",
+    "OutputGatedAttentionAuditReport",
+    "analyze_cross_silicon_roofline_shift",
+    "analyze_hybrid_recurrent_l2_capacity",
+    "audit_output_gated_partial_rope_attention_np",
+    "dequantize_deltanet_state_fp8_np",
+    "l2norm_np",
+    "quantize_deltanet_state_fp8_np",
+    "reference_causal_conv1d_tree_np",
+    "reference_gated_deltanet_recurrent_step_np",
+    "reference_gated_deltanet_tree_cloned_np",
+    "reference_gated_deltanet_tree_verify_np",
 ]
