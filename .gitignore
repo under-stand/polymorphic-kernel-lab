@@ -5,3 +5,6 @@ __pycache__/
 build/
 dist/
 .hot_reload_cache/
+
+.flashinfer_cache/
+.qwen35_prompts_cache.json
