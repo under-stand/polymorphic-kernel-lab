@@ -3376,3 +3376,603 @@ def triton_gated_deltanet_tree_verify(
         return out_tree, _extract_kernel_hw_stats(ck)
     return out_tree
 
+
+# ============================================================================
+# 12. 16th & 17th Handwritten Triton Kernels:
+#     - 16th: Fused (1+w) RMSNorm + Block-32 Walsh-Hadamard + Dual-Exponent MSE
+#             OCP Microscaling Quantizer (`MXFP4 E2M1` & `MXFP8 E4M3` + `UE8M0`)
+#     - 17th: Polymorphic 5th-Gen Blackwell `sm_120` Hardware Block-Scaled
+#             (`mma.sync.aligned.kind::mxf4nvf4 / mxf8f6f4.block_scale`) &
+#             Ada `sm_89` Register-Fallback Split-K Linear Engine
+# ============================================================================
+
+from dataclasses import dataclass
+
+_HAS_TL_DOT_SCALED = hasattr(tl, "dot_scaled")
+
+
+@dataclass
+class PackedMXFPWeight:
+    """Coalesced HBM layout `[K_packed, N]` + `[K // 32, N]` `UE8M0` for 100% burst-aligned `tl.dot_scaled`."""
+
+    w_q_t: torch.Tensor       # [K // 2, N] uint8 for e2m1, or [K, N] float8_e4m3fn for e4m3
+    w_scale_t: torch.Tensor   # [K // 32, N] uint8 UE8M0 (contiguous along N!)
+    rows_n: int
+    cols_k: int
+    fmt: str                  # "e2m1" or "e4m3"
+    use_hadamard32: bool
+    scale_mode: str
+
+    @property
+    def total_bytes(self) -> int:
+        return int(self.w_q_t.numel() * self.w_q_t.element_size() + self.w_scale_t.numel() * self.w_scale_t.element_size())
+
+
+def build_hadamard32_torch(
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Return orthonormal `[32, 32]` Walsh-Hadamard matrix on `device`."""
+    return build_hadamard_matrix_torch(32, device=device, dtype=dtype)
+
+
+@triton.jit
+def _encode_e2m1_nibble_triton(x_scaled):
+    """IEEE round-to-nearest-even `float32 -> uint8 E2M1 nibble (0..15)` in branchless register ALU."""
+    sign_bit = tl.where(x_scaled < 0.0, 8, 0).to(tl.uint8)
+    ax = tl.abs(x_scaled)
+    mag = tl.zeros(ax.shape, dtype=tl.uint8)
+    mag = tl.where(ax > 0.25, 1, mag).to(tl.uint8)
+    mag = tl.where(ax >= 0.75, 2, mag).to(tl.uint8)
+    mag = tl.where(ax > 1.25, 3, mag).to(tl.uint8)
+    mag = tl.where(ax >= 1.75, 4, mag).to(tl.uint8)
+    mag = tl.where(ax > 2.50, 5, mag).to(tl.uint8)
+    mag = tl.where(ax >= 3.50, 6, mag).to(tl.uint8)
+    mag = tl.where(ax > 5.00, 7, mag).to(tl.uint8)
+    return sign_bit | mag
+
+
+@triton.jit
+def _decode_e2m1_nibble_triton(nib):
+    """Branchless arithmetic decode of 4-bit `E2M1` nibble (`0..15`) to `float32` without shared-mem LUT."""
+    mag_i = (nib & 7).to(tl.int32)
+    # Exact polynomial/piecewise mapping for 0..7 -> [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]:
+    val = mag_i.to(tl.float32) * 0.5
+    val = tl.where(mag_i == 5, 3.0, val)
+    val = tl.where(mag_i == 6, 4.0, val)
+    val = tl.where(mag_i == 7, 6.0, val)
+    return tl.where((nib & 8) != 0, -val, val)
+
+
+@triton.jit
+def _ue8m0_to_f32_triton(u_u8):
+    """Exact 1-shift IEEE-754 conversion `2^(u - 127)` for `u in [1, 254]`."""
+    u_i32 = tl.maximum(u_u8.to(tl.int32), 1)
+    return (u_i32 << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _amax_to_ue8m0_ceil_triton(amax, VMAX: tl.constexpr):
+    """Exact bit-extracted `clamp(ceil(log2(amax / VMAX)) + 127, 1, 254)` with zero transcendental drift."""
+    ratio = tl.maximum(amax / VMAX, 1.1754944e-38)
+    bits = ratio.to(tl.int32, bitcast=True)
+    exp_floor = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    u_ceil = exp_floor + tl.where(mant > 0, 1, 0)
+    return tl.minimum(tl.maximum(u_ceil, 1), 254).to(tl.uint8)
+
+
+@triton.jit
+def _fused_rmsnorm_h32_mxfp_quant_kernel(
+    x_ptr,
+    norm_w_ptr,
+    h32_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    cols_k,
+    stride_xm,
+    stride_qm,
+    stride_sm,
+    eps,
+    N_BLOCKS32: tl.constexpr,
+    HAS_RMSNORM: tl.constexpr,
+    ZERO_CENTERED_NORM: tl.constexpr,
+    USE_HADAMARD32: tl.constexpr,
+    USE_MSE2: tl.constexpr,
+    IS_MXFP4: tl.constexpr,
+):
+    """16th Handwritten Triton Kernel: 1-pass `(1+w) RMSNorm + H_32 + Dual-Exponent MSE2 MXFP4/MXFP8`."""
+    row_id = tl.program_id(0)
+    x_row = x_ptr + row_id * stride_xm
+
+    rstd = 1.0
+    if HAS_RMSNORM:
+        sq_acc = tl.zeros([32], dtype=tl.float32)
+        offs_32 = tl.arange(0, 32)
+        for b_idx in range(N_BLOCKS32):
+            col_offs = b_idx * 32 + offs_32
+            xv = tl.load(x_row + col_offs, mask=col_offs < cols_k, other=0.0).to(tl.float32)
+            sq_acc += xv * xv
+        mean_sq = tl.sum(sq_acc, axis=0) / cols_k.to(tl.float32)
+        rstd = tl.rsqrt(mean_sq + eps)
+
+    # Process 16 blocks of 32 (`512` elements) per vector step so `tl.dot([16, 32], [32, 32])` hits Tensor Cores!
+    offs_b16 = tl.arange(0, 16)
+    offs_c32 = tl.arange(0, 32)
+    offs_half = tl.arange(0, 16)
+
+    if USE_HADAMARD32:
+        h32 = tl.load(h32_ptr + offs_c32[:, None] * 32 + offs_c32[None, :])
+
+    n_chunks = tl.cdiv(N_BLOCKS32, 16)
+    for chunk_id in range(n_chunks):
+        blk_ids = chunk_id * 16 + offs_b16
+        valid_blk = blk_ids < N_BLOCKS32
+        col_2d = blk_ids[:, None] * 32 + offs_c32[None, :]
+        valid_2d = valid_blk[:, None] & (col_2d < cols_k)
+
+        x_tile = tl.load(x_row + col_2d, mask=valid_2d, other=0.0).to(tl.float32)
+        if HAS_RMSNORM:
+            nw = tl.load(norm_w_ptr + col_2d, mask=valid_2d, other=0.0).to(tl.float32)
+            w_eff = (1.0 + nw) if ZERO_CENTERED_NORM else nw
+            x_tile = x_tile * rstd * w_eff
+
+        if USE_HADAMARD32:
+            x_tile = tl.dot(x_tile.to(tl.bfloat16), h32)
+
+        amax = tl.max(tl.abs(x_tile), axis=1)
+        if IS_MXFP4:
+            u_ceil = _amax_to_ue8m0_ceil_triton(amax, 6.0)
+            s_ceil = _ue8m0_to_f32_triton(u_ceil)
+            # Load even/odd columns directly for 2-per-byte packing
+            col_even = blk_ids[:, None] * 32 + (offs_half[None, :] * 2)
+            col_odd = col_even + 1
+            # Extract even & odd via reshape `[16, 16, 2]`
+            x_pair = tl.reshape(x_tile, [16, 16, 2])
+            nib_ceil = _encode_e2m1_nibble_triton(x_tile / s_ceil[:, None])
+            u_best = u_ceil
+            nib_best = nib_ceil
+
+            if USE_MSE2:
+                u_lo = tl.maximum(u_ceil.to(tl.int32) - 1, 1).to(tl.uint8)
+                s_lo = _ue8m0_to_f32_triton(u_lo)
+                nib_lo = _encode_e2m1_nibble_triton(x_tile / s_lo[:, None])
+                rec_ceil = _decode_e2m1_nibble_triton(nib_ceil) * s_ceil[:, None]
+                rec_lo = _decode_e2m1_nibble_triton(nib_lo) * s_lo[:, None]
+                err_ceil = tl.sum((x_tile - rec_ceil) * (x_tile - rec_ceil), axis=1)
+                err_lo = tl.sum((x_tile - rec_lo) * (x_tile - rec_lo), axis=1)
+                pick_lo = err_lo < err_ceil
+                u_best = tl.where(pick_lo, u_lo, u_ceil)
+                nib_best = tl.where(pick_lo[:, None], nib_lo, nib_ceil)
+
+            # Pack `[16, 32]` nibbles -> `[16, 16]` packed uint8 (`low = 2j, high = 2j+1`)
+            nib_3d = tl.reshape(nib_best, [16, 16, 2])
+            # Reduce along size-2 pair axis using bit-shift weights `[1, 16]`:
+            pair_shift = tl.arange(0, 2)[None, None, :] * 4
+            packed_u8 = tl.sum((nib_3d.to(tl.int32) << pair_shift), axis=2).to(tl.uint8)
+            q_cols = blk_ids[:, None] * 16 + offs_half[None, :]
+            tl.store(
+                q_out_ptr + row_id * stride_qm + q_cols,
+                packed_u8,
+                mask=valid_blk[:, None] & (q_cols < (cols_k // 2)),
+            )
+            tl.store(scale_out_ptr + row_id * stride_sm + blk_ids, u_best, mask=valid_blk)
+        else:
+            u_ceil = _amax_to_ue8m0_ceil_triton(amax, 448.0)
+            s_ceil = _ue8m0_to_f32_triton(u_ceil)
+            q_fp8 = tl.minimum(tl.maximum(x_tile / s_ceil[:, None], -448.0), 448.0).to(tl.float8e4nv)
+            tl.store(q_out_ptr + row_id * stride_qm + col_2d, q_fp8, mask=valid_2d)
+            tl.store(scale_out_ptr + row_id * stride_sm + blk_ids, u_ceil, mask=valid_blk)
+
+
+def triton_fused_hadamard32_mxfp_quantize(
+    x: torch.Tensor,
+    fmt: str = "e2m1",
+    use_hadamard32: bool = True,
+    scale_mode: str = "mse2",
+    norm_weight: Optional[torch.Tensor] = None,
+    zero_centered_norm: bool = True,
+    eps: float = 1e-6,
+    h32: Optional[torch.Tensor] = None,
+    q_out: Optional[torch.Tensor] = None,
+    scale_out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor] | Tuple[Tuple[torch.Tensor, torch.Tensor], Dict[str, int]]:
+    """Fused 1-pass `(optional RMSNorm) + H_32 + Dual-Exponent MSE2` `MXFP4/MXFP8` quantizer."""
+    orig_shape = x.shape
+    cols_k = orig_shape[-1]
+    if cols_k % 32 != 0:
+        raise ValueError(f"cols_k={cols_k} must be divisible by 32")
+    x_2d = x.reshape(-1, cols_k)
+    rows_m = x_2d.shape[0]
+    n_blocks = cols_k // 32
+    is_mxfp4 = fmt == "e2m1"
+    if fmt not in ("e2m1", "e4m3"):
+        raise ValueError(f"Unsupported fmt={fmt}")
+
+    if use_hadamard32 and h32 is None:
+        h32 = build_hadamard32_torch(device=x.device, dtype=torch.bfloat16)
+    dummy_h = h32 if h32 is not None else x_2d
+    has_norm = norm_weight is not None
+    dummy_nw = norm_weight if has_norm else x_2d
+
+    if q_out is None:
+        if is_mxfp4:
+            q_out = torch.empty((rows_m, cols_k // 2), device=x.device, dtype=torch.uint8)
+        else:
+            q_out = torch.empty((rows_m, cols_k), device=x.device, dtype=torch.float8_e4m3fn)
+    else:
+        q_out = q_out.view(rows_m, -1)
+
+    if scale_out is None:
+        scale_out = torch.empty((rows_m, n_blocks), device=x.device, dtype=torch.uint8)
+    else:
+        scale_out = scale_out.view(rows_m, n_blocks)
+
+    ck = _fused_rmsnorm_h32_mxfp_quant_kernel[(rows_m,)](
+        x_2d,
+        dummy_nw,
+        dummy_h,
+        q_out,
+        scale_out,
+        cols_k,
+        x_2d.stride(0),
+        q_out.stride(0),
+        scale_out.stride(0),
+        eps,
+        N_BLOCKS32=n_blocks,
+        HAS_RMSNORM=has_norm,
+        ZERO_CENTERED_NORM=zero_centered_norm,
+        USE_HADAMARD32=use_hadamard32,
+        USE_MSE2=(scale_mode == "mse2"),
+        IS_MXFP4=is_mxfp4,
+        num_warps=4,
+    )
+    q_res = q_out.view(*orig_shape[:-1], cols_k // 2 if is_mxfp4 else cols_k)
+    s_res = scale_out.view(*orig_shape[:-1], n_blocks)
+    if return_hw_stats:
+        return (q_res, s_res), _extract_kernel_hw_stats(ck)
+    return q_res, s_res
+
+
+def pack_weight_mxfp_torch(
+    weight: torch.Tensor,
+    fmt: str = "e2m1",
+    use_hadamard32: bool = True,
+    scale_mode: str = "mse2",
+    h32: Optional[torch.Tensor] = None,
+) -> PackedMXFPWeight:
+    """Offline-quantize `[N, K]` weight into coalesced `[K_packed, N]` + `[K // 32, N]` `PackedMXFPWeight`."""
+    rows_n, cols_k = weight.shape
+    wq, ws = triton_fused_hadamard32_mxfp_quantize(
+        weight,
+        fmt=fmt,
+        use_hadamard32=use_hadamard32,
+        scale_mode=scale_mode,
+        h32=h32,
+    )
+    return PackedMXFPWeight(
+        w_q_t=wq.t().contiguous(),
+        w_scale_t=ws.t().contiguous(),
+        rows_n=rows_n,
+        cols_k=cols_k,
+        fmt=fmt,
+        use_hadamard32=use_hadamard32,
+        scale_mode=scale_mode,
+    )
+
+
+if _HAS_TL_DOT_SCALED:
+    @triton.jit
+    def _blackwell_mxfp_block_scaled_linear_kernel(
+        xq_ptr,
+        xs_ptr,
+        wqt_ptr,
+        wst_ptr,
+        out_ptr,
+        rows_m,
+        rows_n,
+        cols_k,
+        stride_xqm,
+        stride_xsm,
+        stride_wqk,
+        stride_wsk,
+        stride_os,
+        stride_om,
+        FMT: tl.constexpr,
+        IS_MXFP4: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        """17th Handwritten Triton Kernel (Blackwell `sm_120` Hardware `block_scale` Tensor-Core Path)."""
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        pid_sk = tl.program_id(2)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        valid_m = offs_m < rows_m
+        valid_n = offs_n < rows_n
+
+        PACK_K: tl.constexpr = BLOCK_K // 2 if IS_MXFP4 else BLOCK_K
+        SCALE_K: tl.constexpr = BLOCK_K // 32
+
+        total_k_tiles = tl.cdiv(cols_k, BLOCK_K)
+        tiles_per_sk = tl.cdiv(total_k_tiles, SPLIT_K)
+        start_kt = pid_sk * tiles_per_sk
+        end_kt = tl.minimum(start_kt + tiles_per_sk, total_k_tiles)
+
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        offs_pk = tl.arange(0, PACK_K)
+        offs_sk = tl.arange(0, SCALE_K)
+        zero_s = tl.full([1, 1], 127, dtype=tl.uint8)
+        zero_ab = tl.zeros([1, 1], dtype=tl.uint8 if IS_MXFP4 else tl.float8e4nv)
+
+        for kt in range(start_kt, end_kt):
+            pk_idx = kt * PACK_K + offs_pk
+            sk_idx = kt * SCALE_K + offs_sk
+            valid_pk = pk_idx < (cols_k // 2 if IS_MXFP4 else cols_k)
+            valid_sk = sk_idx < (cols_k // 32)
+
+            a_tile = tl.load(
+                xq_ptr + offs_m[:, None] * stride_xqm + pk_idx[None, :],
+                mask=valid_m[:, None] & valid_pk[None, :],
+                other=zero_ab,
+            )
+            b_tile = tl.load(
+                wqt_ptr + pk_idx[:, None] * stride_wqk + offs_n[None, :],
+                mask=valid_pk[:, None] & valid_n[None, :],
+                other=zero_ab,
+            )
+            sa_tile = tl.load(
+                xs_ptr + offs_m[:, None] * stride_xsm + sk_idx[None, :],
+                mask=valid_m[:, None] & valid_sk[None, :],
+                other=zero_s,
+            )
+            # Coalesced load along offs_n `[SCALE_K, BLOCK_N]`, transposed in registers to `[BLOCK_N, SCALE_K]`!
+            sb_t = tl.load(
+                wst_ptr + sk_idx[:, None] * stride_wsk + offs_n[None, :],
+                mask=valid_sk[:, None] & valid_n[None, :],
+                other=zero_s,
+            )
+            sb_tile = tl.trans(sb_t)
+            acc = tl.dot_scaled(a_tile, sa_tile, FMT, b_tile, sb_tile, FMT, acc=acc)
+
+        out_base = out_ptr + (pid_sk * stride_os if SPLIT_K > 1 else 0)
+        tl.store(
+            out_base + offs_m[:, None] * stride_om + offs_n[None, :],
+            acc.to(out_ptr.dtype.element_ty),
+            mask=valid_m[:, None] & valid_n[None, :],
+        )
+
+
+@triton.jit
+def _ada_mxfp_emulated_linear_kernel(
+    xq_ptr,
+    xs_ptr,
+    wqt_ptr,
+    wst_ptr,
+    out_ptr,
+    rows_m,
+    rows_n,
+    cols_k,
+    stride_xqm,
+    stride_xsm,
+    stride_wqk,
+    stride_wsk,
+    stride_os,
+    stride_om,
+    IS_MXFP4: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Polymorphic Ada `sm_89` Fallback for `MXFP4/MXFP8` (register `UE8M0 + E2M1` dequant -> `BF16` MMA)."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_m = offs_m < rows_m
+    valid_n = offs_n < rows_n
+
+    # Process one 32-element MX block (`BLOCK_K=32`) per step so `UE8M0` scale applies cleanly per block!
+    total_blocks = cols_k // 32
+    blocks_per_sk = tl.cdiv(total_blocks, SPLIT_K)
+    start_b = pid_sk * blocks_per_sk
+    end_b = tl.minimum(start_b + blocks_per_sk, total_blocks)
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    offs_16 = tl.arange(0, 16)
+    offs_32 = tl.arange(0, 32)
+
+    for b_idx in range(start_b, end_b):
+        sa_u8 = tl.load(xs_ptr + offs_m * stride_xsm + b_idx, mask=valid_m, other=127)
+        sb_u8 = tl.load(wst_ptr + b_idx * stride_wsk + offs_n, mask=valid_n, other=127)
+        sa_f = _ue8m0_to_f32_triton(sa_u8)
+        sb_f = _ue8m0_to_f32_triton(sb_u8)
+
+        if IS_MXFP4:
+            pk_offs = b_idx * 16 + offs_16
+            a_pack = tl.load(xq_ptr + offs_m[:, None] * stride_xqm + pk_offs[None, :], mask=valid_m[:, None], other=0)
+            b_pack = tl.load(wqt_ptr + pk_offs[:, None] * stride_wqk + offs_n[None, :], mask=valid_n[None, :], other=0)
+
+            a_lo = _decode_e2m1_nibble_triton(a_pack & 0x0F).to(tl.bfloat16)
+            a_hi = _decode_e2m1_nibble_triton((a_pack >> 4) & 0x0F).to(tl.bfloat16)
+            b_lo = _decode_e2m1_nibble_triton(b_pack & 0x0F).to(tl.bfloat16)
+            b_hi = _decode_e2m1_nibble_triton((b_pack >> 4) & 0x0F).to(tl.bfloat16)
+
+            dot_blk = tl.dot(a_lo, b_lo) + tl.dot(a_hi, b_hi)
+            acc += dot_blk * (sa_f[:, None] * sb_f[None, :])
+        else:
+            k_offs = b_idx * 32 + offs_32
+            a_fp8 = tl.load(xq_ptr + offs_m[:, None] * stride_xqm + k_offs[None, :], mask=valid_m[:, None], other=0.0)
+            b_fp8 = tl.load(wqt_ptr + k_offs[:, None] * stride_wqk + offs_n[None, :], mask=valid_n[None, :], other=0.0)
+            # Native sm_89 FP8 Tensor Core `[BLOCK_M, 32] x [32, BLOCK_N]`!
+            dot_blk = tl.dot(a_fp8, b_fp8)
+            acc += dot_blk * (sa_f[:, None] * sb_f[None, :])
+
+    out_base = out_ptr + (pid_sk * stride_os if SPLIT_K > 1 else 0)
+    tl.store(
+        out_base + offs_m[:, None] * stride_om + offs_n[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=valid_m[:, None] & valid_n[None, :],
+    )
+
+
+def select_mxfp_linear_schedule(
+    rows_m: int,
+    rows_n: int,
+    cols_k: int,
+    fmt: str = "e2m1",
+    cc_major: int = 12,
+) -> Tuple[int, int, int]:
+    """Return `(block_n, block_k, split_k)` autotuned for `110`-SM Blackwell `sm_120` & Ada `sm_89`."""
+    if cc_major < 10:
+        # Ada sm_89 register-dequant fallback operates on 32-element MX blocks
+        bn = 128 if rows_n >= 16384 else (64 if rows_n >= 4096 else 32)
+        sk = 2 if (rows_m <= 16 and rows_n <= 4096 and cols_k >= 8192) else 1
+        return bn, 128, sk
+
+    is_fp4 = fmt == "e2m1"
+    if rows_n >= 65536:
+        return 128, (256 if is_fp4 else 128), 1
+    if rows_n >= 20000:
+        sk = 4 if (rows_m <= 16 and is_fp4) else (2 if rows_m <= 16 else 1)
+        return 128, 128, sk
+    if cols_k >= 8192 and rows_n <= 8192:
+        if is_fp4:
+            # block_n=32 yields 4096/32 = 128 CTAs (> 110 SMs) in 1 single launch with ZERO Split-K reduction overhead!
+            return 32, 256, 1
+        sk = 2 if rows_m <= 16 else 1
+        return 64, 128, sk
+    if rows_n >= 8192:
+        return 64, 128, 1
+    return (32 if is_fp4 else 64), (256 if is_fp4 else 128), 1
+
+
+def triton_mxfp_block_scaled_linear(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_packed: PackedMXFPWeight,
+    out_dtype: torch.dtype = torch.bfloat16,
+    out_buf: Optional[torch.Tensor] = None,
+    split_k_scratch: Optional[torch.Tensor] = None,
+    split_k: Optional[int] = None,
+    block_n: Optional[int] = None,
+    block_k: Optional[int] = None,
+    force_emulated: bool = False,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """Polymorphic `MXFP4 / MXFP8` Block-Scaled Linear (`Blackwell sm_120` Hardware `block_scale` + `Ada` Fallback)."""
+    orig_prefix = x_q.shape[:-1]
+    rows_m = int(math.prod(orig_prefix))
+    rows_n = w_packed.rows_n
+    cols_k = w_packed.cols_k
+    is_mxfp4 = w_packed.fmt == "e2m1"
+
+    cc_major = torch.cuda.get_device_capability(x_q.device)[0]
+    eff_cc = 8 if force_emulated else cc_major
+    auto_bn, auto_bk, auto_sk = select_mxfp_linear_schedule(rows_m, rows_n, cols_k, fmt=w_packed.fmt, cc_major=eff_cc)
+    if block_n is None:
+        block_n = auto_bn
+    if block_k is None:
+        block_k = auto_bk
+    if split_k is None:
+        split_k = auto_sk
+
+    xq_2d = x_q.reshape(rows_m, -1)
+    xs_2d = x_scale.reshape(rows_m, -1)
+    block_m = 16 if rows_m <= 16 else (32 if rows_m <= 32 else 64)
+
+    use_hw_block_scale = _HAS_TL_DOT_SCALED and (cc_major >= 10) and (not force_emulated)
+
+    if split_k > 1:
+        if split_k_scratch is None:
+            part = torch.empty((split_k, rows_m, rows_n), device=x_q.device, dtype=torch.float32)
+        else:
+            part = split_k_scratch[:split_k, :rows_m, :rows_n]
+        target_buf = part
+        stride_os = part.stride(0)
+        stride_om = part.stride(1)
+    else:
+        if out_buf is None:
+            out_buf = torch.empty((rows_m, rows_n), device=x_q.device, dtype=out_dtype)
+        else:
+            out_buf = out_buf.view(rows_m, rows_n)
+        target_buf = out_buf
+        stride_os = 0
+        stride_om = out_buf.stride(0)
+
+    grid = (triton.cdiv(rows_n, block_n), triton.cdiv(rows_m, block_m), split_k)
+    if use_hw_block_scale:
+        ck = _blackwell_mxfp_block_scaled_linear_kernel[grid](
+            xq_2d,
+            xs_2d,
+            w_packed.w_q_t,
+            w_packed.w_scale_t,
+            target_buf,
+            rows_m,
+            rows_n,
+            cols_k,
+            xq_2d.stride(0),
+            xs_2d.stride(0),
+            w_packed.w_q_t.stride(0),
+            w_packed.w_scale_t.stride(0),
+            stride_os,
+            stride_om,
+            FMT=w_packed.fmt,
+            IS_MXFP4=is_mxfp4,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            SPLIT_K=split_k,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        ck = _ada_mxfp_emulated_linear_kernel[grid](
+            xq_2d,
+            xs_2d,
+            w_packed.w_q_t,
+            w_packed.w_scale_t,
+            target_buf,
+            rows_m,
+            rows_n,
+            cols_k,
+            xq_2d.stride(0),
+            xs_2d.stride(0),
+            w_packed.w_q_t.stride(0),
+            w_packed.w_scale_t.stride(0),
+            stride_os,
+            stride_om,
+            IS_MXFP4=is_mxfp4,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            SPLIT_K=split_k,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    if split_k > 1:
+        if out_buf is None:
+            out_buf = torch.sum(target_buf, dim=0).to(out_dtype)
+        else:
+            out_buf = out_buf.view(rows_m, rows_n)
+            out_buf.copy_(torch.sum(target_buf, dim=0).to(out_dtype))
+
+    res = out_buf.view(*orig_prefix, rows_n)
+    if return_hw_stats:
+        stats = _extract_kernel_hw_stats(ck)
+        if use_hw_block_scale and hasattr(ck, "asm") and "ptx" in ck.asm:
+            ptx = ck.asm["ptx"]
+            stats["has_hw_block_scale_mma"] = int("block_scale" in ptx)
+        else:
+            stats["has_hw_block_scale_mma"] = 0
+        return res, stats
+    return res
+
+

@@ -1,5 +1,22 @@
 """Polymorphic Kernel Lab: Selective-Softmax Triton Kernels & Persistent Hot-Reload Harness."""
 
+from polykern.blackwell_mxfp import (
+    BlackwellMXFPRooflineReport,
+    E2M1_LUT_16,
+    E2M1_POS_VALUES,
+    MXFPQuantDistortionReport,
+    analyze_blackwell_mxfp_roofline,
+    apply_block32_hadamard_np,
+    audit_mxfp4_deadband_and_hadamard_rescue_np,
+    dequantize_mxfp4_block32_np,
+    dequantize_mxfp8_block32_np,
+    encode_e2m1_nibbles_np,
+    float32_amax_to_ue8m0_ceil_np,
+    quantize_mxfp4_block32_np,
+    quantize_mxfp8_block32_np,
+    reference_mxfp_block_scaled_matmul_np,
+    ue8m0_to_float32_np,
+)
 from polykern.deltanet_mtp_and_blackwell import (
     CrossSiliconRooflineReport,
     HybridRecurrentL2Report,
@@ -137,4 +154,19 @@ __all__ = [
     "reference_gated_deltanet_recurrent_step_np",
     "reference_gated_deltanet_tree_cloned_np",
     "reference_gated_deltanet_tree_verify_np",
+    "BlackwellMXFPRooflineReport",
+    "E2M1_LUT_16",
+    "E2M1_POS_VALUES",
+    "MXFPQuantDistortionReport",
+    "analyze_blackwell_mxfp_roofline",
+    "apply_block32_hadamard_np",
+    "audit_mxfp4_deadband_and_hadamard_rescue_np",
+    "dequantize_mxfp4_block32_np",
+    "dequantize_mxfp8_block32_np",
+    "encode_e2m1_nibbles_np",
+    "float32_amax_to_ue8m0_ceil_np",
+    "quantize_mxfp4_block32_np",
+    "quantize_mxfp8_block32_np",
+    "reference_mxfp_block_scaled_matmul_np",
+    "ue8m0_to_float32_np",
 ]
