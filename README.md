@@ -1,6 +1,6 @@
 # Polymorphic Kernel Lab
 
-First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`17` handwritten kernel families, `42/42` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
+First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`19` handwritten kernel families, `48/48` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
 
 1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
    * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
@@ -29,6 +29,9 @@ First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`17` handwritten k
 9. **Native Blackwell `sm_120` 5th-Gen Block-Scaled Tensor Cores (`MXFP4` / `MXFP8`), `UE8M0` Deadband Rescue, `FlashInfer 0.7.6` `128K` Calibration & `215.1 tok/s` `Qwen3.5-9B` Engine ([`BLACKWELL_MXFP_AND_FLASHINFER076_V08.md`](results/blackwell-mxfp-v08/BLACKWELL_MXFP_AND_FLASHINFER076_V08.md))**:
    * **5th-Gen `block_scale` PTX Lowering Law & 16th/17th Triton Kernels (`42/42` GPU Tests on `Blackwell sm_120` & `Ada sm_89`)**: Audits `Triton 3.9 / CUDA 13.2` PTX on `sm_120`, proving homogeneous `e2m1 x e2m1` emits **`64 x mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X`** (`0` spills, `4x` denser than `BF16`) and `e4m3 x e4m3` emits `128 x m16n8k32.kind::mxf8f6f4.block_scale` (`0` spills), whereas mixed `e4m3 x e2m1` silently degrades to software `bf16` MMA with `16` spills. Our **16th** (`triton_fused_hadamard32_mxfp_quantize`, fusing `(1+w)` `RMSNorm + H_32 + Dual-Exponent MSE2 UE8M0`) + **17th** (`triton_mxfp_block_scaled_linear`) kernels beat iso-silicon software-emulated `E2M1 -> BF16` MMA by **`5.98x–10.99x`**, accelerate `mlp.gate_up [24576, 4096]` (`192 -> 51.0 MiB < 96 MiB` L2) by **`5.331x`** over `RMSNorm + cuBLAS BF16`, and accelerate `Qwen3.5-9B`'s `248,320 x 4,096` `lm_head` (`1,940 -> 515.3 MiB`) by **`3.705x`** (`1,708.6 -> 461.2 µs`, **`1,094.8 GB/s` cold GDDR7 bandwidth**).
    * **`FlashInfer 0.7.6` `128K` Blackwell Calibration & `215.1 tok/s` `32`-Layer `Qwen3.5-9B` `MXFP4/MXFP8` `CUDA Graph`**: At `128K` (`B=2, M_tree=8`), our 11th Paged-Tree `Ark-FP8` bitmask kernel (`92.36 µs`) beats C++/CUDA **`FlashInfer 0.7.6` `BatchPrefill(custom_mask)` (`454.46 µs`) by `4.921x` (`38.29x` vs `8x FlashInfer 0.7.6 BF16`)**. On real `32`-layer `Qwen3.5-9B`, `H_32 + MSE2` doubles `{4.0, 6.0}` `E2M1` ring usage (`7.5% -> 15.7%`) and cuts median KL **`2.28x`** (`H32-MXFP8`: `median KL = 0.00155`, `31/32` Top-1, `100%` Top-5), reaching **`159.10 tok/s` (peak `171.71`, `2.47x`) in `7.80 GiB` `H32-MXFP8`** and **`132.13 tok/s` (`M=1`, `2.05x`) -> `188.06 tok/s` (peak `215.09 tok/s`, `2.92x` vs BF16 `M=1`) in `4.02 GiB` `H32-MSE2-MXFP4`**.
+10. **18th Fused `SwiGLU+H32+MXFP` Kernel, 19th `0-ULP` Topology- & Batch-Invariant Speculative Engine (`192/192` Bit-Exact `MXFP4` Parity) & `5.40 GiB` Pareto `MXFP4+MXFP8` (`skip-K`) ([`BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md`](results/blackwell-mxfp-v09/BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md))**:
+   * **Defeating 4-Bit `E2M1` Threshold Chaos (`68/192 -> 192/192 = 100%` Bit-Exact Parity) & 18th/19th Triton Kernels (`48/48` Tests, `0` Spills)**: Exposes how tiny upstream `M=1` vs `M=6` floating-point non-associativity gets discontinuously amplified across 7 `E2M1` mid-tread thresholds (`1.9453` Step-0 logit drift, collapsing non-invariant 4-bit speculative parity to `68/192`). Our **18th** 2D-parallel fused `SwiGLU + H_32 + MSE2-MXFP` kernel (`40 regs / 0 spills`, **`4.53x–4.97x` faster**: `20.59 -> 4.14 µs`) and **19th** topology- & batch-invariant kernel suite (`triton_batch_invariant_causal_conv1d_silu` [`3.77x` faster], `small_linear`, `gqa_attention` with masked identity no-ops, and `rmsnorm` + left-associative Split-K) eliminate **100% of `M=1` vs `M=6` drift (`0.000000` ULP)**, restoring **`192/192` (`100.0%`) lossless greedy equivalence** across uniform `MXFP4` (**`183.17 tok/s`, peak `207.50`**), `Pareto-SweetSpot` (**`177.63 tok/s`, peak `203.01`**), and `MXFP8` (**`163.73 tok/s`, peak `172.08`**)!
+   * **Real `Qwen3.5-9B` (`225` Matrices) Kurtosis Census & `5.40 GiB` `Pareto-SweetSpot`**: Measures `24x–30x` fourth-moment kurtosis suppression under $H_{32}$ (`1,308.3 -> 43.2`, `SwiGLU down_proj` `803.1 -> 28.4`, `lm_head` `20.1 -> 3.60`). Routing heavy-tailed `mlp.down_proj` + residual/vocab readouts (`out_proj`, `o_proj`, `lm_head`) to homogeneous `MXFP8` (`mxf8f6f4.block_scale`) while keeping the `RMSNorm`-bounded bulk in homogeneous `MXFP4` (`mxf4nvf4.block_scale`) reaches **`31/32` (`96.88%`) Top-1 & `32/32` (`100%`) Top-5 agreement with `BF16`** at **`5.40 GiB` (`2.82x` compression)** and **`177.63–203.01 tok/s`**!
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -57,7 +60,7 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 17 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, Zero-Clone DeltaNet & MXFP4/8)
+    triton_kernels.py      # 19 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, Fused SwiGLU & 0-ULP Batch-Invariant)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
@@ -71,9 +74,13 @@ polymorphic-kernel-lab/
     qwen3_moe_v06_l20_study.py # Real 48L Qwen3-30B-A3B (6,144 experts) CUDA-Graph MoE, QK-Norm beacons & Paged-Tree FP8
     deltanet_mtp_and_blackwell.py # Gated DeltaNet FP8 state, Zero-Clone tree walk, Output-Gate sink audit & Blackwell roofline
     qwen35_blackwell_v07_study.py # 3-GPU (L20 / RTX 5880 / Blackwell 5000) Roofline triad & 32L Qwen3.5-9B + MTP CUDA Graph
-    blackwell_mxfp.py      # OCP MXFP4 (E2M1+UE8M0) octave deadband, H_32+MSE2 rescue & 5th-Gen Tensor-Core roofline
+    blackwell_mxfp.py      # OCP MXFP4 (E2M1+UE8M0) deadband, H_32+MSE2, kurtosis/Pareto solver & E2M1 threshold chaos
     blackwell_mxfp_v08_study.py # Blackwell sm_120 PTX audit, FlashInfer 0.7.6 128K & 32L Qwen3.5-9B MXFP4/MXFP8 CUDA Graph
+    blackwell_mxfp_v09_study.py # 18th Fused SwiGLU, 19th 0-ULP Batch-Invariant 192/192 MXFP4 parity & 5.40GiB Pareto study
   results/
+    blackwell-mxfp-v09/
+      blackwell_mxfp_v09.json # Persisted Blackwell sm_120 18th/19th kernels, kurtosis census, Pareto KL & 192/192 parity
+      BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md # Defeating 4-bit speculative chaos & 5.40 GiB Pareto Qwen3.5-9B report
     blackwell-mxfp-v08/
       blackwell_mxfp_v08.json # Persisted Blackwell sm_120 PTX, FlashInfer 0.7.6 128K & 32L Qwen3.5-9B MXFP4/MXFP8 telemetry
       BLACKWELL_MXFP_AND_FLASHINFER076_V08.md # 5th-Gen block_scale PTX law, UE8M0 deadband & 215 tok/s Qwen3.5 report
@@ -101,7 +108,7 @@ polymorphic-kernel-lab/
     test_pmst_and_flashinfer.py # Prefix-trie multiplexing, 2D ancestor mask, lossless hedge rescue & 10th fused kernel parity
     test_moe_and_paged_tree.py # 1-int32 bitmask, W4A16-G32 roundtrip, Cauchy-Schwarz 4-Gauge & 11th-13th GPU kernel parity
     test_deltanet_mtp_and_blackwell.py # Zero-Clone DeltaNet tree walk, FP8 col state, Output-Gate audit & 14th-15th GPU parity
-    test_blackwell_mxfp.py # UE8M0 octave deadband, H_32+MSE2 rescue, 16th-17th MXFP4/MXFP8 kernels & sm_120 PTX audit
+    test_blackwell_mxfp.py # UE8M0 deadband, H_32+MSE2, kurtosis Pareto, E2M1 chaos & 16th-19th zero-spill/0-ULP kernels
 ```
 
 ## Quick Start

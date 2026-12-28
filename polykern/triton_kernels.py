@@ -3958,11 +3958,15 @@ def triton_mxfp_block_scaled_linear(
         )
 
     if split_k > 1:
+        # Strict left-to-right IEEE-754 summation order guarantees 0-ULP batch invariance across M=1 and M_tree!
+        s_acc = target_buf[0]
+        for s_idx in range(1, split_k):
+            s_acc = s_acc + target_buf[s_idx]
         if out_buf is None:
-            out_buf = torch.sum(target_buf, dim=0).to(out_dtype)
+            out_buf = s_acc.to(out_dtype)
         else:
             out_buf = out_buf.view(rows_m, rows_n)
-            out_buf.copy_(torch.sum(target_buf, dim=0).to(out_dtype))
+            out_buf.copy_(s_acc.to(out_dtype))
 
     res = out_buf.view(*orig_prefix, rows_n)
     if return_hw_stats:
@@ -3974,5 +3978,578 @@ def triton_mxfp_block_scaled_linear(
             stats["has_hw_block_scale_mma"] = 0
         return res, stats
     return res
+
+
+# ============================================================================
+# 13. 18th & 19th Handwritten Triton Kernels: Fused SwiGLU+H32+MXFP & Batch-Invariant Speculative Verification (v0.9)
+# ============================================================================
+
+
+@triton.jit
+def _fused_swiglu_h32_mxfp_quant_kernel(
+    gu_ptr,
+    h32_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    inter_dim,
+    n_blocks32,
+    stride_gum,
+    stride_qm,
+    stride_sm,
+    USE_HADAMARD32: tl.constexpr,
+    USE_MSE2: tl.constexpr,
+    IS_MXFP4: tl.constexpr,
+):
+    """18th Handwritten Triton Kernel: 2D-Parallel 1-Pass `SwiGLU + H_32 + Dual-Exponent MSE2 MXFP4/MXFP8`.
+
+    Grid `(rows_m, cdiv(inter_dim // 32, 16))` (`24` CTAs at `M=1, I=12288`, `144` CTAs at `M=6, I=12288`
+    saturating all `110` Blackwell SMs!). Eliminates the `[M, 12288]` intermediate global-memory round-trip
+    of `F.silu(gate) * up` across all 32 MLP layers per step with `0` register spills and `0`-ULP batch invariance.
+    """
+    row_id = tl.program_id(0)
+    chunk_id = tl.program_id(1)
+
+    offs_b16 = tl.arange(0, 16)
+    offs_c32 = tl.arange(0, 32)
+    offs_half = tl.arange(0, 16)
+
+    blk_ids = chunk_id * 16 + offs_b16
+    valid_blk = blk_ids < n_blocks32
+    col_2d = blk_ids[:, None] * 32 + offs_c32[None, :]
+    valid_2d = valid_blk[:, None] & (col_2d < inter_dim)
+
+    gu_row = gu_ptr + row_id * stride_gum
+    gate_tile = tl.load(gu_row + col_2d, mask=valid_2d, other=0.0).to(tl.float32)
+    up_tile = tl.load(gu_row + inter_dim + col_2d, mask=valid_2d, other=0.0).to(tl.float32)
+    act_tile = (gate_tile * tl.sigmoid(gate_tile)) * up_tile
+
+    if USE_HADAMARD32:
+        h32 = tl.load(h32_ptr + offs_c32[:, None] * 32 + offs_c32[None, :])
+        act_tile = tl.dot(act_tile.to(tl.bfloat16), h32)
+
+    amax = tl.max(tl.abs(act_tile), axis=1)
+    if IS_MXFP4:
+        u_ceil = _amax_to_ue8m0_ceil_triton(amax, 6.0)
+        s_ceil = _ue8m0_to_f32_triton(u_ceil)
+        nib_ceil = _encode_e2m1_nibble_triton(act_tile / s_ceil[:, None])
+        u_best = u_ceil
+        nib_best = nib_ceil
+
+        if USE_MSE2:
+            u_lo = tl.maximum(u_ceil.to(tl.int32) - 1, 1).to(tl.uint8)
+            s_lo = _ue8m0_to_f32_triton(u_lo)
+            nib_lo = _encode_e2m1_nibble_triton(act_tile / s_lo[:, None])
+            rec_ceil = _decode_e2m1_nibble_triton(nib_ceil) * s_ceil[:, None]
+            rec_lo = _decode_e2m1_nibble_triton(nib_lo) * s_lo[:, None]
+            err_ceil = tl.sum((act_tile - rec_ceil) * (act_tile - rec_ceil), axis=1)
+            err_lo = tl.sum((act_tile - rec_lo) * (act_tile - rec_lo), axis=1)
+            pick_lo = err_lo < err_ceil
+            u_best = tl.where(pick_lo, u_lo, u_ceil)
+            nib_best = tl.where(pick_lo[:, None], nib_lo, nib_ceil)
+
+        nib_3d = tl.reshape(nib_best, [16, 16, 2])
+        pair_shift = tl.arange(0, 2)[None, None, :] * 4
+        packed_u8 = tl.sum((nib_3d.to(tl.int32) << pair_shift), axis=2).to(tl.uint8)
+        q_cols = blk_ids[:, None] * 16 + offs_half[None, :]
+        tl.store(
+            q_out_ptr + row_id * stride_qm + q_cols,
+            packed_u8,
+            mask=valid_blk[:, None] & (q_cols < (inter_dim // 2)),
+        )
+        tl.store(scale_out_ptr + row_id * stride_sm + blk_ids, u_best, mask=valid_blk)
+    else:
+        u_ceil = _amax_to_ue8m0_ceil_triton(amax, 448.0)
+        s_ceil = _ue8m0_to_f32_triton(u_ceil)
+        q_fp8 = tl.minimum(tl.maximum(act_tile / s_ceil[:, None], -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(q_out_ptr + row_id * stride_qm + col_2d, q_fp8, mask=valid_2d)
+        tl.store(scale_out_ptr + row_id * stride_sm + blk_ids, u_ceil, mask=valid_blk)
+
+
+def triton_fused_swiglu_hadamard32_mxfp_quantize(
+    gate_up: torch.Tensor,
+    fmt: str = "e2m1",
+    use_hadamard32: bool = True,
+    scale_mode: str = "mse2",
+    h32: Optional[torch.Tensor] = None,
+    q_out: Optional[torch.Tensor] = None,
+    scale_out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor] | Tuple[Tuple[torch.Tensor, torch.Tensor], Dict[str, int]]:
+    """Fused 1-pass `SwiGLU ([..., 2*I] -> [..., I]) + H_32 + Dual-Exponent MSE2` `MXFP4/MXFP8` quantizer."""
+    orig_prefix = gate_up.shape[:-1]
+    two_inter = int(gate_up.shape[-1])
+    if two_inter % 64 != 0:
+        raise ValueError(f"gate_up last dim {two_inter} must be divisible by 64")
+    inter_dim = two_inter // 2
+    n_blocks32 = inter_dim // 32
+    gu_2d = gate_up.reshape(-1, two_inter)
+    rows_m = int(gu_2d.shape[0])
+    is_mxfp4 = fmt == "e2m1"
+    if fmt not in ("e2m1", "e4m3"):
+        raise ValueError(f"Unsupported fmt={fmt}")
+
+    if use_hadamard32 and h32 is None:
+        h32 = build_hadamard32_torch(device=gate_up.device, dtype=torch.bfloat16)
+    dummy_h = h32 if h32 is not None else gu_2d
+
+    if q_out is None:
+        if is_mxfp4:
+            q_out = torch.empty((rows_m, inter_dim // 2), device=gate_up.device, dtype=torch.uint8)
+        else:
+            q_out = torch.empty((rows_m, inter_dim), device=gate_up.device, dtype=torch.float8_e4m3fn)
+    else:
+        q_out = q_out.view(rows_m, -1)
+
+    if scale_out is None:
+        scale_out = torch.empty((rows_m, n_blocks32), device=gate_up.device, dtype=torch.uint8)
+    else:
+        scale_out = scale_out.view(rows_m, n_blocks32)
+
+    grid = (rows_m, triton.cdiv(n_blocks32, 16))
+    ck = _fused_swiglu_h32_mxfp_quant_kernel[grid](
+        gu_2d,
+        dummy_h,
+        q_out,
+        scale_out,
+        inter_dim,
+        n_blocks32,
+        gu_2d.stride(0),
+        q_out.stride(0),
+        scale_out.stride(0),
+        USE_HADAMARD32=use_hadamard32,
+        USE_MSE2=(scale_mode == "mse2"),
+        IS_MXFP4=is_mxfp4,
+        num_warps=4,
+    )
+    q_res = q_out.view(*orig_prefix, inter_dim // 2 if is_mxfp4 else inter_dim)
+    s_res = scale_out.view(*orig_prefix, n_blocks32)
+    if return_hw_stats:
+        return (q_res, s_res), _extract_kernel_hw_stats(ck)
+    return q_res, s_res
+
+
+@triton.jit
+def _batch_invariant_causal_conv1d_silu_kernel(
+    conv_state_ptr,
+    x_seq_ptr,
+    conv_w_ptr,
+    gather_idx_ptr,
+    out_ptr,
+    channels,
+    stride_sc,
+    stride_xm,
+    stride_wc,
+    stride_gm,
+    stride_om,
+    HAS_GATHER_IDX: tl.constexpr,
+    UPDATE_CONV_STATE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """19th Handwritten Triton Kernel (Part A): 0-ULP Batch-Invariant 4-Tap `CausalConv1d + SiLU`.
+
+    Reads `conv_state [C, 3]` and `x_seq [M, C]` directly in-place without `torch.cat` or `[M, 4, C]`
+    intermediate broadcast tensors, unrolling `(((t0*w0) + (t1*w1)) + (t2*w2)) + (t3*w3)` in exact
+    left-to-right `FP32` order so `M=1` single-step decode and `M_tree` prefix-tree verification are bit-identical!
+    """
+    m_id = tl.program_id(0)
+    c_blk = tl.program_id(1)
+    offs_c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    valid_c = offs_c < channels
+
+    if HAS_GATHER_IDX:
+        g_row = gather_idx_ptr + m_id * stride_gm
+        i0 = tl.load(g_row + 0)
+        i1 = tl.load(g_row + 1)
+        i2 = tl.load(g_row + 2)
+        i3 = tl.load(g_row + 3)
+    else:
+        i0 = 0
+        i1 = 1
+        i2 = 2
+        i3 = 3
+
+    # Indices 0, 1, 2 live in conv_state [C, 3]; indices >= 3 live in x_seq [i - 3, C]!
+    t0 = tl.where(
+        i0 < 3,
+        tl.load(conv_state_ptr + offs_c * stride_sc + tl.minimum(i0, 2), mask=valid_c & (i0 < 3), other=0.0),
+        tl.load(x_seq_ptr + tl.maximum(i0 - 3, 0) * stride_xm + offs_c, mask=valid_c & (i0 >= 3), other=0.0),
+    ).to(tl.float32)
+    t1 = tl.where(
+        i1 < 3,
+        tl.load(conv_state_ptr + offs_c * stride_sc + tl.minimum(i1, 2), mask=valid_c & (i1 < 3), other=0.0),
+        tl.load(x_seq_ptr + tl.maximum(i1 - 3, 0) * stride_xm + offs_c, mask=valid_c & (i1 >= 3), other=0.0),
+    ).to(tl.float32)
+    t2 = tl.where(
+        i2 < 3,
+        tl.load(conv_state_ptr + offs_c * stride_sc + tl.minimum(i2, 2), mask=valid_c & (i2 < 3), other=0.0),
+        tl.load(x_seq_ptr + tl.maximum(i2 - 3, 0) * stride_xm + offs_c, mask=valid_c & (i2 >= 3), other=0.0),
+    ).to(tl.float32)
+    t3 = tl.where(
+        i3 < 3,
+        tl.load(conv_state_ptr + offs_c * stride_sc + tl.minimum(i3, 2), mask=valid_c & (i3 < 3), other=0.0),
+        tl.load(x_seq_ptr + tl.maximum(i3 - 3, 0) * stride_xm + offs_c, mask=valid_c & (i3 >= 3), other=0.0),
+    ).to(tl.float32)
+
+    w_base = conv_w_ptr + offs_c * stride_wc
+    w0 = tl.load(w_base + 0, mask=valid_c, other=0.0).to(tl.float32)
+    w1 = tl.load(w_base + 1, mask=valid_c, other=0.0).to(tl.float32)
+    w2 = tl.load(w_base + 2, mask=valid_c, other=0.0).to(tl.float32)
+    w3 = tl.load(w_base + 3, mask=valid_c, other=0.0).to(tl.float32)
+
+    acc = (((t0 * w0) + (t1 * w1)) + (t2 * w2)) + (t3 * w3)
+    silu = acc * tl.sigmoid(acc)
+    tl.store(out_ptr + m_id * stride_om + offs_c, silu.to(out_ptr.dtype.element_ty), mask=valid_c)
+
+    if UPDATE_CONV_STATE:
+        tl.store(conv_state_ptr + offs_c * stride_sc + 0, t1.to(conv_state_ptr.dtype.element_ty), mask=valid_c)
+        tl.store(conv_state_ptr + offs_c * stride_sc + 1, t2.to(conv_state_ptr.dtype.element_ty), mask=valid_c)
+        tl.store(conv_state_ptr + offs_c * stride_sc + 2, t3.to(conv_state_ptr.dtype.element_ty), mask=valid_c)
+
+
+@triton.jit
+def _batch_invariant_small_linear_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    cols_k,
+    stride_xm,
+    stride_wn,
+    stride_om,
+    BLOCK_K: tl.constexpr,
+):
+    """19th Handwritten Triton Kernel (Part B): 0-ULP Batch-Invariant Narrow Linear (`in_proj_ba [M, K] @ [N, K]^T`)."""
+    m_id = tl.program_id(0)
+    n_id = tl.program_id(1)
+
+    offs_k = tl.arange(0, BLOCK_K)
+    n_steps = tl.cdiv(cols_k, BLOCK_K)
+    acc = 0.0
+    x_row = x_ptr + m_id * stride_xm
+    w_row = w_ptr + n_id * stride_wn
+    for ks in range(0, n_steps):
+        k_idx = ks * BLOCK_K + offs_k
+        valid_k = k_idx < cols_k
+        xv = tl.load(x_row + k_idx, mask=valid_k, other=0.0).to(tl.float32)
+        wv = tl.load(w_row + k_idx, mask=valid_k, other=0.0).to(tl.float32)
+        acc += tl.sum(xv * wv, axis=0)
+    tl.store(out_ptr + m_id * stride_om + n_id, acc.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _batch_invariant_rmsnorm_kernel(
+    x_ptr,
+    w_ptr,
+    z_ptr,
+    out_ptr,
+    cols_d,
+    stride_xm,
+    stride_zm,
+    stride_om,
+    eps,
+    ZERO_CENTERED: tl.constexpr,
+    HAS_SILU_GATE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """19th Handwritten Triton Kernel (Part D): 0-ULP Row-Independent `(1+w) RMSNorm` & `Gated-RMSNorm`."""
+    row_id = tl.program_id(0)
+    offs_d = tl.arange(0, BLOCK_D)
+    n_steps = tl.cdiv(cols_d, BLOCK_D)
+    x_row = x_ptr + row_id * stride_xm
+
+    sq_sum = 0.0
+    for ds in range(0, n_steps):
+        d_idx = ds * BLOCK_D + offs_d
+        valid_d = d_idx < cols_d
+        xv = tl.load(x_row + d_idx, mask=valid_d, other=0.0).to(tl.float32)
+        sq_sum += tl.sum(xv * xv, axis=0)
+    rstd = tl.rsqrt(sq_sum / cols_d.to(tl.float32) + eps)
+
+    out_row = out_ptr + row_id * stride_om
+    z_row = z_ptr + row_id * stride_zm
+    for ds in range(0, n_steps):
+        d_idx = ds * BLOCK_D + offs_d
+        valid_d = d_idx < cols_d
+        xv = tl.load(x_row + d_idx, mask=valid_d, other=0.0).to(tl.float32)
+        wv = tl.load(w_ptr + d_idx, mask=valid_d, other=0.0).to(tl.float32)
+        w_eff = (1.0 + wv) if ZERO_CENTERED else wv
+        if HAS_SILU_GATE:
+            normed_bf16 = (xv * rstd).to(out_ptr.dtype.element_ty).to(tl.float32)
+            zv = tl.load(z_row + d_idx, mask=valid_d, other=0.0).to(tl.float32)
+            yn = w_eff * normed_bf16 * (zv * tl.sigmoid(zv))
+        else:
+            yn = xv * rstd * w_eff
+        tl.store(out_row + d_idx, yn.to(out_ptr.dtype.element_ty), mask=valid_d)
+
+
+def triton_batch_invariant_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    zero_centered: bool = True,
+    silu_gate: Optional[torch.Tensor] = None,
+    out_buf: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """0-ULP Batch-Invariant `(1+w) RMSNorm` / `SiLU-Gated RMSNorm` (1 CTA per row `[..., D]`)."""
+    orig_shape = x.shape
+    cols_d = int(orig_shape[-1])
+    x_2d = x.reshape(-1, cols_d)
+    rows_m = int(x_2d.shape[0])
+    has_gate = silu_gate is not None
+    z_2d = silu_gate.reshape(rows_m, cols_d) if has_gate else x_2d  # type: ignore[union-attr]
+
+    if out_buf is None:
+        out_buf = torch.empty((rows_m, cols_d), device=x.device, dtype=x.dtype)
+    else:
+        out_buf = out_buf.view(rows_m, cols_d)
+
+    block_d = 128 if cols_d <= 256 else 256
+    ck = _batch_invariant_rmsnorm_kernel[(rows_m,)](
+        x_2d,
+        weight,
+        z_2d,
+        out_buf,
+        cols_d,
+        x_2d.stride(0),
+        z_2d.stride(0),
+        out_buf.stride(0),
+        eps,
+        ZERO_CENTERED=zero_centered,
+        HAS_SILU_GATE=has_gate,
+        BLOCK_D=block_d,
+        num_warps=2 if cols_d <= 256 else 4,
+    )
+    res = out_buf.view(orig_shape)
+    if return_hw_stats:
+        return res, _extract_kernel_hw_stats(ck)
+    return res
+
+
+@triton.jit
+def _batch_invariant_gqa_attention_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    bias_ptr,
+    out_ptr,
+    n_prefix_tiles,
+    kv_len,
+    sm_scale,
+    stride_qh,
+    stride_qm,
+    stride_kh,
+    stride_kl,
+    stride_vh,
+    stride_vl,
+    stride_bm,
+    stride_oh,
+    stride_om,
+    KV_GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+):
+    """19th Handwritten Triton Kernel (Part C): Topology- & Batch-Invariant 0-ULP `Full-GQA` Decode/Tree Verify.
+
+    1. Reduces shared contiguous prefix tiles `0 .. n_prefix_tiles * BLOCK_KV - 1` with `BLOCK_KV=16` online softmax.
+    2. Steps remaining tail slots `n_prefix_tiles * BLOCK_KV .. kv_len - 1` sequentially, treating masked sibling
+       tree branches (`bias <= -1e30`) as exact IEEE-754 identity no-ops (`m_i, l_i, acc` untouched) so any tree
+       branch at non-contiguous KV slots matches sequential `M=1` greedy decoding to `0.000000` (`0` ULP)!
+    """
+    m_id = tl.program_id(0)
+    hq_id = tl.program_id(1)
+    hkv_id = hq_id // KV_GROUP
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_kv = tl.arange(0, BLOCK_KV)
+
+    q_vec = tl.load(q_ptr + hq_id * stride_qh + m_id * stride_qm + offs_d).to(tl.float32) * sm_scale
+    k_base = k_ptr + hkv_id * stride_kh
+    v_base = v_ptr + hkv_id * stride_vh
+    b_base = bias_ptr + m_id * stride_bm
+
+    m_i = -float("inf")
+    l_i = 0.0
+    acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+    for kt in range(0, n_prefix_tiles):
+        kv_idx = kt * BLOCK_KV + offs_kv
+        k_tile = tl.load(k_base + kv_idx[:, None] * stride_kl + offs_d[None, :]).to(tl.float32)
+        bias_vec = tl.load(b_base + kv_idx).to(tl.float32)
+        scores = tl.sum(k_tile * q_vec[None, :], axis=1) + bias_vec
+
+        m_ij = tl.maximum(m_i, tl.max(scores, axis=0))
+        m_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+        p = tl.where(scores <= -1e30, 0.0, tl.exp(scores - m_safe))
+        alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_safe))
+
+        v_tile = tl.load(v_base + kv_idx[:, None] * stride_vl + offs_d[None, :]).to(tl.float32)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
+        m_i = m_ij
+
+    tail_start = n_prefix_tiles * BLOCK_KV
+    for kv_s in range(tail_start, kv_len):
+        b_val = tl.load(b_base + kv_s).to(tl.float32)
+        is_vis = b_val > -1e30
+        k_vec = tl.load(k_base + kv_s * stride_kl + offs_d, mask=is_vis, other=0.0).to(tl.float32)
+        v_vec = tl.load(v_base + kv_s * stride_vl + offs_d, mask=is_vis, other=0.0).to(tl.float32)
+        score = tl.sum(k_vec * q_vec, axis=0) + b_val
+
+        m_new = tl.maximum(m_i, score)
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_safe))
+        p_s = tl.exp(score - m_safe)
+
+        m_i = tl.where(is_vis, m_new, m_i)
+        l_i = tl.where(is_vis, l_i * alpha + p_s, l_i)
+        acc = tl.where(is_vis, acc * alpha + p_s * v_vec, acc)
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    out_vec = (acc * inv_l).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + hq_id * stride_oh + m_id * stride_om + offs_d, out_vec)
+
+
+def triton_batch_invariant_causal_conv1d_silu(
+    conv_state: torch.Tensor,
+    x_seq: torch.Tensor,
+    conv_w: torch.Tensor,
+    gather_idx: Optional[torch.Tensor] = None,
+    update_conv_state: bool = False,
+    out_buf: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """0-ULP Batch-Invariant 4-tap `CausalConv1d + SiLU` (`conv_state [1, C, 3]` or `[C, 3]`, `x_seq [1, M, C]` or `[M, C]`)."""
+    cs_2d = conv_state.view(-1, 3)
+    channels = int(cs_2d.shape[0])
+    orig_shape = x_seq.shape
+    x_2d = x_seq.reshape(-1, channels)
+    rows_m = int(x_2d.shape[0])
+    if update_conv_state and rows_m != 1:
+        raise ValueError("update_conv_state=True requires rows_m == 1")
+    cw_2d = conv_w.view(channels, 4)
+
+    has_gather = gather_idx is not None
+    dummy_g = gather_idx if has_gather else x_2d
+    stride_gm = gather_idx.stride(0) if has_gather else 0  # type: ignore[union-attr]
+
+    if out_buf is None:
+        out_buf = torch.empty((rows_m, channels), device=x_seq.device, dtype=x_seq.dtype)
+    else:
+        out_buf = out_buf.view(rows_m, channels)
+
+    block_c = 256
+    ck = _batch_invariant_causal_conv1d_silu_kernel[(rows_m, triton.cdiv(channels, block_c))](
+        cs_2d,
+        x_2d,
+        cw_2d,
+        dummy_g,
+        out_buf,
+        channels,
+        cs_2d.stride(0),
+        x_2d.stride(0),
+        cw_2d.stride(0),
+        stride_gm,
+        out_buf.stride(0),
+        HAS_GATHER_IDX=has_gather,
+        UPDATE_CONV_STATE=update_conv_state,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    res = out_buf.view(orig_shape)
+    if return_hw_stats:
+        return res, _extract_kernel_hw_stats(ck)
+    return res
+
+
+def triton_batch_invariant_small_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_buf: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """0-ULP Batch-Invariant Narrow Linear (`[... , K] @ [N, K]^T`, e.g., `Gated-DeltaNet` `in_proj_ba`)."""
+    orig_prefix = x.shape[:-1]
+    cols_k = int(x.shape[-1])
+    rows_n = int(weight.shape[0])
+    x_2d = x.reshape(-1, cols_k)
+    rows_m = int(x_2d.shape[0])
+
+    if out_buf is None:
+        out_buf = torch.empty((rows_m, rows_n), device=x.device, dtype=x.dtype)
+    else:
+        out_buf = out_buf.view(rows_m, rows_n)
+
+    ck = _batch_invariant_small_linear_kernel[(rows_m, rows_n)](
+        x_2d,
+        weight,
+        out_buf,
+        cols_k,
+        x_2d.stride(0),
+        weight.stride(0),
+        out_buf.stride(0),
+        BLOCK_K=256,
+        num_warps=2,
+    )
+    res = out_buf.view(*orig_prefix, rows_n)
+    if return_hw_stats:
+        return res, _extract_kernel_hw_stats(ck)
+    return res
+
+
+def triton_batch_invariant_gqa_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    attn_bias: torch.Tensor,
+    kv_len: Optional[int] = None,
+    shared_prefix_len: int = 0,
+    out_buf: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, int]]:
+    """0-ULP Topology- & Batch-Invariant `Full-GQA` (`q: [1, H_q, M_q, D]`, `k_cache/v_cache: [1, H_kv, L, D]`)."""
+    if q.shape[0] != 1:
+        raise ValueError("triton_batch_invariant_gqa_attention expects batch=1 `[1, H_q, M_q, D]`")
+    _, h_q, m_q, head_dim = q.shape
+    h_kv = int(k_cache.shape[1])
+    eff_kv_len = int(k_cache.shape[2]) if kv_len is None else int(kv_len)
+    if head_dim not in (64, 128, 256):
+        raise ValueError(f"Unsupported head_dim={head_dim}")
+
+    if out_buf is None:
+        out_buf = torch.empty_like(q)
+    else:
+        out_buf = out_buf.view(1, h_q, m_q, head_dim)
+
+    block_kv = 16
+    n_prefix_tiles = max(min(int(shared_prefix_len), eff_kv_len) // block_kv, 0)
+    bias_2d = attn_bias.view(m_q, attn_bias.shape[-1])
+    sm_scale = 1.0 / math.sqrt(float(head_dim))
+    ck = _batch_invariant_gqa_attention_kernel[(m_q, h_q)](
+        q[0],
+        k_cache[0],
+        v_cache[0],
+        bias_2d,
+        out_buf[0],
+        n_prefix_tiles,
+        eff_kv_len,
+        sm_scale,
+        q.stride(1),
+        q.stride(2),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        bias_2d.stride(0),
+        out_buf.stride(1),
+        out_buf.stride(2),
+        KV_GROUP=h_q // h_kv,
+        HEAD_DIM=head_dim,
+        BLOCK_KV=block_kv,
+        num_warps=4,
+    )
+    if return_hw_stats:
+        return out_buf, _extract_kernel_hw_stats(ck)
+    return out_buf
+
 
 

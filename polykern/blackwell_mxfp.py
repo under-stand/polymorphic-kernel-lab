@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Literal, Tuple
+from typing import Dict, List, Literal, Sequence, Tuple
 
 import numpy as np
 
@@ -340,4 +340,220 @@ def analyze_blackwell_mxfp_roofline(
         mma_insts_per_128x128x128_mxfp4=64,
         predicted_bw_limited_speedup_mxfp8=bf16_bytes / mxfp8_bytes,
         predicted_bw_limited_speedup_mxfp4=bf16_bytes / mxfp4_bytes,
+    )
+
+
+@dataclass(frozen=True)
+class SwiGLUKurtosisSensitivityReport:
+    """Heavy-tail kurtosis and rate-distortion marginal gain (`MXFP4 -> MXFP8`) for a linear operator."""
+
+    name: str
+    rows_n: int
+    cols_k: int
+    activation_kurtosis: float
+    h32_activation_kurtosis: float
+    weight_kurtosis: float
+    mxfp4_bytes: int
+    mxfp8_bytes: int
+    delta_bytes_fp8_minus_fp4: int
+    inner_prod_mse_mxfp4: float
+    inner_prod_mse_mxfp8: float
+    mse_reduction_fp8_over_fp4_x: float
+    marginal_mse_gain_per_mib: float
+
+
+@dataclass(frozen=True)
+class OperatorMXFPSensitivityCandidate:
+    """Candidate operator or operator-group for Lagrangian Pareto `MXFP4 / MXFP8` format routing."""
+
+    name: str
+    mxfp4_bytes: int
+    mxfp8_bytes: int
+    distortion_mxfp4: float
+    distortion_mxfp8: float
+
+    @property
+    def delta_bytes(self) -> int:
+        return int(self.mxfp8_bytes - self.mxfp4_bytes)
+
+    @property
+    def delta_distortion(self) -> float:
+        return float(max(self.distortion_mxfp4 - self.distortion_mxfp8, 0.0))
+
+    @property
+    def marginal_gain_per_byte(self) -> float:
+        return self.delta_distortion / float(max(self.delta_bytes, 1))
+
+
+@dataclass(frozen=True)
+class ParetoMXFPAllocationReport:
+    """Result of Lagrangian Pareto `MXFP4 + MXFP8` homogeneous Tensor-Core format allocation."""
+
+    max_budget_bytes: int
+    allocated_bytes: int
+    all_mxfp4_bytes: int
+    all_mxfp8_bytes: int
+    total_distortion: float
+    all_mxfp4_distortion: float
+    all_mxfp8_distortion: float
+    distortion_reduction_vs_all_mxfp4_x: float
+    upgraded_to_mxfp8: Tuple[str, ...]
+    kept_in_mxfp4: Tuple[str, ...]
+    format_map: Dict[str, Literal["e2m1", "e4m3"]]
+
+
+@dataclass(frozen=True)
+class ThresholdChaosAuditReport:
+    """Quantifies 4-bit `E2M1` mid-tread threshold flip amplification from tiny upstream ULP drift."""
+
+    input_max_abs_perturbation: float
+    e2m1_nibble_flip_rate: float
+    bf16_output_rmse_drift: float
+    mxfp4_output_rmse_drift: float
+    chaos_amplification_vs_bf16_x: float
+
+
+def _fourth_moment_kurtosis_np(arr: np.ndarray) -> float:
+    x = np.asarray(arr, dtype=np.float64).ravel()
+    m2 = float(np.mean(x * x))
+    if m2 <= 1e-24:
+        return 0.0
+    m4 = float(np.mean((x * x) ** 2))
+    return float(m4 / (m2 * m2))
+
+
+def compute_kurtosis_and_mxfp_sensitivity_np(
+    name: str,
+    act: np.ndarray,
+    weight: np.ndarray,
+) -> SwiGLUKurtosisSensitivityReport:
+    """Measure post-activation fourth-moment kurtosis and `MXFP4 -> MXFP8` rate-distortion slope."""
+    x_f = np.asarray(act, dtype=np.float32)
+    w_f = np.asarray(weight, dtype=np.float32)
+    rows_n, cols_k = w_f.shape
+    if cols_k % 32 != 0:
+        raise ValueError(f"cols_k={cols_k} must be divisible by 32")
+
+    act_kurt = _fourth_moment_kurtosis_np(x_f)
+    h32_act_kurt = _fourth_moment_kurtosis_np(apply_block32_hadamard_np(x_f))
+    w_kurt = _fourth_moment_kurtosis_np(w_f)
+
+    y_ref = (x_f @ w_f.T).astype(np.float32)
+    y_fp4 = reference_mxfp_block_scaled_matmul_np(x_f, w_f, fmt="e2m1", use_hadamard32=True, scale_mode="mse2")
+    y_fp8 = reference_mxfp_block_scaled_matmul_np(x_f, w_f, fmt="e4m3", use_hadamard32=True, scale_mode="amax_ceil")
+
+    mse4 = float(np.mean((y_ref - y_fp4) ** 2))
+    mse8 = float(np.mean((y_ref - y_fp8) ** 2))
+
+    elems = int(rows_n) * int(cols_k)
+    b_fp4 = (elems // 2) + (elems // 32)
+    b_fp8 = elems + (elems // 32)
+    d_bytes = b_fp8 - b_fp4
+    d_mib = float(d_bytes) / float(1024 ** 2)
+
+    return SwiGLUKurtosisSensitivityReport(
+        name=name,
+        rows_n=int(rows_n),
+        cols_k=int(cols_k),
+        activation_kurtosis=act_kurt,
+        h32_activation_kurtosis=h32_act_kurt,
+        weight_kurtosis=w_kurt,
+        mxfp4_bytes=b_fp4,
+        mxfp8_bytes=b_fp8,
+        delta_bytes_fp8_minus_fp4=d_bytes,
+        inner_prod_mse_mxfp4=mse4,
+        inner_prod_mse_mxfp8=mse8,
+        mse_reduction_fp8_over_fp4_x=float(mse4 / max(mse8, 1e-18)),
+        marginal_mse_gain_per_mib=float(max(mse4 - mse8, 0.0) / max(d_mib, 1e-12)),
+    )
+
+
+def solve_pareto_mxfp4_mxfp8_allocation(
+    candidates: Sequence[OperatorMXFPSensitivityCandidate],
+    max_total_bytes: int,
+) -> ParetoMXFPAllocationReport:
+    """Lagrangian Pareto allocator upgrading highest `ΔD / ΔB` operators to homogeneous `MXFP8` (`e4m3 × e4m3`).
+
+    Every operator remains strictly homogeneous (`e2m1 × e2m1` or `e4m3 × e4m3`) so Blackwell `sm_120`
+    always emits native `m16n8k64.kind::mxf4nvf4.block_scale` or `m16n8k32.kind::mxf8f6f4.block_scale`
+    with zero silent `bf16` fallbacks and zero register spills.
+    """
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+    base_bytes = sum(c.mxfp4_bytes for c in candidates)
+    full8_bytes = sum(c.mxfp8_bytes for c in candidates)
+    if max_total_bytes < base_bytes:
+        raise ValueError(f"max_total_bytes={max_total_bytes} < all_mxfp4_bytes={base_bytes}")
+
+    all4_dist = sum(c.distortion_mxfp4 for c in candidates)
+    all8_dist = sum(c.distortion_mxfp8 for c in candidates)
+
+    ranked = sorted(candidates, key=lambda c: c.marginal_gain_per_byte, reverse=True)
+    cur_bytes = base_bytes
+    cur_dist = all4_dist
+    upgraded: List[str] = []
+    kept: List[str] = []
+    fmt_map: Dict[str, Literal["e2m1", "e4m3"]] = {}
+
+    for c in ranked:
+        if c.delta_distortion > 0.0 and (cur_bytes + c.delta_bytes) <= max_total_bytes:
+            cur_bytes += c.delta_bytes
+            cur_dist -= c.delta_distortion
+            upgraded.append(c.name)
+            fmt_map[c.name] = "e4m3"
+        else:
+            kept.append(c.name)
+            fmt_map[c.name] = "e2m1"
+
+    return ParetoMXFPAllocationReport(
+        max_budget_bytes=int(max_total_bytes),
+        allocated_bytes=int(cur_bytes),
+        all_mxfp4_bytes=int(base_bytes),
+        all_mxfp8_bytes=int(full8_bytes),
+        total_distortion=float(max(cur_dist, 0.0)),
+        all_mxfp4_distortion=float(all4_dist),
+        all_mxfp8_distortion=float(all8_dist),
+        distortion_reduction_vs_all_mxfp4_x=float(all4_dist / max(cur_dist, 1e-18)),
+        upgraded_to_mxfp8=tuple(upgraded),
+        kept_in_mxfp4=tuple(kept),
+        format_map=fmt_map,
+    )
+
+
+def audit_e2m1_threshold_chaos_amplification_np(
+    x_m1: np.ndarray,
+    x_mtree: np.ndarray,
+    weight: np.ndarray,
+) -> ThresholdChaosAuditReport:
+    """Measure how a tiny `M=1` vs `M=6` upstream ULP drift gets amplified by discontinuous `E2M1` midpoints."""
+    xm1 = np.asarray(x_m1, dtype=np.float32)
+    xmt = np.asarray(x_mtree, dtype=np.float32)
+    w_f = np.asarray(weight, dtype=np.float32)
+
+    max_in_diff = float(np.max(np.abs(xm1 - xmt)))
+    q1, s1 = quantize_mxfp4_block32_np(xm1, scale_mode="mse2", use_hadamard32=True)
+    qt, st = quantize_mxfp4_block32_np(xmt, scale_mode="mse2", use_hadamard32=True)
+
+    lo_diff = (q1 & np.uint8(0x0F)) != (qt & np.uint8(0x0F))
+    hi_diff = (q1 >> np.uint8(4)) != (qt >> np.uint8(4))
+    s_diff = np.repeat(s1 != st, 16, axis=-1)
+    flip_rate = float(0.5 * (np.mean(lo_diff | s_diff) + np.mean(hi_diff | s_diff)))
+
+    # BF16 reference output drift vs MXFP4 output drift
+    xm1_bf16 = (xm1.astype(np.float16)).astype(np.float32)
+    xmt_bf16 = (xmt.astype(np.float16)).astype(np.float32)
+    y_bf16_1 = xm1_bf16 @ w_f.T
+    y_bf16_t = xmt_bf16 @ w_f.T
+    bf16_drift = float(np.sqrt(np.mean((y_bf16_1 - y_bf16_t) ** 2)))
+
+    y_fp4_1 = reference_mxfp_block_scaled_matmul_np(xm1, w_f, fmt="e2m1", use_hadamard32=True, scale_mode="mse2")
+    y_fp4_t = reference_mxfp_block_scaled_matmul_np(xmt, w_f, fmt="e2m1", use_hadamard32=True, scale_mode="mse2")
+    fp4_drift = float(np.sqrt(np.mean((y_fp4_1 - y_fp4_t) ** 2)))
+
+    return ThresholdChaosAuditReport(
+        input_max_abs_perturbation=max_in_diff,
+        e2m1_nibble_flip_rate=flip_rate,
+        bf16_output_rmse_drift=bf16_drift,
+        mxfp4_output_rmse_drift=fp4_drift,
+        chaos_amplification_vs_bf16_x=float(fp4_drift / max(bf16_drift, 1e-12)),
     )
