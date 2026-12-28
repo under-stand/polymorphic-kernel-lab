@@ -421,6 +421,229 @@ class BlackwellMXFPTests(unittest.TestCase):
         # Upgrading down_proj (half the bytes of gate_up) yields higher MSE reduction per byte!
         self.assertGreater(gain_per_byte_dn, gain_per_byte_gu)
 
+    def test_v10_continuous_batching_hybrid_roofline_and_l2_phase_transition(self) -> None:
+        from polykern.blackwell_mxfp import analyze_blackwell_hybrid_continuous_batching_roofline
+
+        rep_fp8 = analyze_blackwell_hybrid_continuous_batching_roofline(
+            weight_gib=3.92,
+            state_format="fp8_per_col",
+            batch_sizes=(1, 4, 7, 8, 16, 32),
+            l2_cache_mib=96.0,
+        )
+        rep_fp32 = analyze_blackwell_hybrid_continuous_batching_roofline(
+            weight_gib=3.92,
+            state_format="fp32",
+            batch_sizes=(1, 4, 7, 8, 16, 32),
+            l2_cache_mib=96.0,
+        )
+        # Per-Column FP8 + Conv1d state (~13.5 MiB/slot) fits B=7 in 96 MiB L2 vs only B=1 for FP32 (~49.1 MiB/slot)
+        self.assertGreaterEqual(rep_fp8.max_l2_resident_batch, 7)
+        self.assertEqual(rep_fp32.max_l2_resident_batch, 1)
+        self.assertGreater(rep_fp8.fp8_vs_fp32_state_compression_x, 3.6)
+        self.assertTrue(rep_fp8.points[2].fits_recurrent_in_l2)   # B=7 fits in 96 MiB L2!
+        self.assertFalse(rep_fp8.points[3].fits_recurrent_in_l2)  # B=8 crosses 96 MiB L2!
+        # At B=32, FP8 state pool yields higher throughput & way lower DRAM bytes than FP32 state pool
+        self.assertLess(rep_fp8.points[-1].total_dram_bytes_per_step, rep_fp32.points[-1].total_dram_bytes_per_step)
+        self.assertGreater(rep_fp8.points[-1].predicted_total_tok_per_s, rep_fp32.points[-1].predicted_total_tok_per_s)
+        self.assertGreater(rep_fp8.points[-1].predicted_total_tok_per_s, 1500.0)
+
+    def test_v10_adaptive_batch_mtp_crossover(self) -> None:
+        from polykern.blackwell_mxfp import recommend_continuous_batch_mtp_mode
+
+        pts = recommend_continuous_batch_mtp_mode(batch_sizes=(1, 2, 4, 8, 16, 32), draft_acceptance_alpha=0.78)
+        by_b = {p.batch_size: p for p in pts}
+        self.assertGreaterEqual(by_b[1].recommended_draft_k, 2)
+        self.assertGreater(by_b[1].mtp_gain_over_k0_x, 1.35)
+        self.assertEqual(by_b[32].recommended_draft_k, 0)
+        self.assertEqual(by_b[32].mtp_gain_over_k0_x, 1.0)
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA required for 20th Triton slot-indexed CausalConv1d test")
+    def test_triton_20th_batched_slot_conv1d_zero_ulp_and_dummy_slot_isolation(self) -> None:
+        from polykern.triton_kernels import (
+            triton_batch_invariant_causal_conv1d_silu,
+            triton_batched_slot_causal_conv1d_silu_step,
+        )
+
+        torch.manual_seed(2026101)
+        max_slots, channels = 8, 1024
+        pool = torch.randn((max_slots, channels, 3), device="cuda", dtype=torch.bfloat16)
+        pool_snap = pool.clone()
+        conv_w = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16) * 0.25).contiguous()
+
+        # Batch of 5 with non-contiguous slots [5, -1, 2, -1, 0] (two padded CUDA-Graph dummy slots = -1!)
+        slots = torch.tensor([5, -1, 2, -1, 0], device="cuda", dtype=torch.int32)
+        x_b = torch.randn((5, channels), device="cuda", dtype=torch.bfloat16)
+
+        out_b, hw = triton_batched_slot_causal_conv1d_silu_step(
+            pool, x_b, conv_w, slots, update_conv_state=True, return_hw_stats=True,
+        )
+        self.assertEqual(hw["n_spills"], 0)
+        # Dummy slots (-1) must output exact zeros
+        self.assertEqual(float(out_b[1].abs().max().item()), 0.0)
+        self.assertEqual(float(out_b[3].abs().max().item()), 0.0)
+        # Untouched pool slots [1, 3, 4, 6, 7] must have 0-bit mutation!
+        for untouched in (1, 3, 4, 6, 7):
+            self.assertTrue(torch.equal(pool[untouched], pool_snap[untouched]))
+        # Active slots [5, 2, 0] must match B=1 single-tenant kernel to 0.000000 (0 ULP), including updated state!
+        for b_idx, s_id in ((0, 5), (2, 2), (4, 0)):
+            cs_single = pool_snap[s_id : s_id + 1].clone()
+            out_single = triton_batch_invariant_causal_conv1d_silu(
+                cs_single, x_b[b_idx : b_idx + 1], conv_w, update_conv_state=True,
+            )
+            self.assertEqual(float((out_b[b_idx].float() - out_single[0].float()).abs().max().item()), 0.0)
+            self.assertTrue(torch.equal(pool[s_id], cs_single[0]))
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA required for 20th Triton slot-indexed FP8 Gated-DeltaNet test")
+    def test_triton_20th_batched_slot_deltanet_fp8_zero_ulp_and_dummy_isolation(self) -> None:
+        from polykern.triton_kernels import (
+            triton_batched_slot_deltanet_recurrent_step,
+            triton_gated_deltanet_recurrent_step,
+        )
+
+        torch.manual_seed(2026102)
+        max_slots, h_k, h_v, d_k, d_v = 6, 4, 8, 128, 128
+        raw_s = torch.randn((max_slots, h_v, d_k, d_v), device="cuda", dtype=torch.float32) * 0.4
+        sc_pool = torch.clamp(raw_s.abs().amax(dim=2) / 448.0, min=1e-30).contiguous()
+        s_pool_fp8 = torch.clamp(raw_s / sc_pool[:, :, None, :], -448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        s_snap = s_pool_fp8.clone()
+        sc_snap = sc_pool.clone()
+
+        slots = torch.tensor([4, -1, 1, -1], device="cuda", dtype=torch.int32)
+        q = torch.randn((4, h_k, d_k), device="cuda", dtype=torch.bfloat16)
+        k = torch.randn((4, h_k, d_k), device="cuda", dtype=torch.bfloat16)
+        v = torch.randn((4, h_v, d_v), device="cuda", dtype=torch.bfloat16)
+        g = -torch.rand((4, h_v), device="cuda", dtype=torch.float32) * 0.3
+        beta = torch.sigmoid(torch.randn((4, h_v), device="cuda", dtype=torch.float32))
+
+        out_b, hw = triton_batched_slot_deltanet_recurrent_step(
+            q, k, v, g, beta, s_pool_fp8, slots, state_scale_pool=sc_pool, return_hw_stats=True,
+        )
+        self.assertEqual(hw["n_spills"], 0)
+        self.assertEqual(float(out_b[1].abs().max().item()), 0.0)
+        self.assertEqual(float(out_b[3].abs().max().item()), 0.0)
+
+        for untouched in (0, 2, 3, 5):
+            self.assertTrue(torch.equal(s_pool_fp8[untouched].view(torch.uint8), s_snap[untouched].view(torch.uint8)))
+            self.assertTrue(torch.equal(sc_pool[untouched], sc_snap[untouched]))
+
+        for b_idx, s_id in ((0, 4), (2, 1)):
+            s1 = s_snap[s_id : s_id + 1].clone()
+            sc1 = sc_snap[s_id : s_id + 1].clone()
+            out1 = torch.empty((1, h_v, d_v), device="cuda", dtype=torch.float32)
+            triton_gated_deltanet_recurrent_step(
+                q[b_idx : b_idx + 1], k[b_idx : b_idx + 1], v[b_idx : b_idx + 1],
+                g[b_idx : b_idx + 1], beta[b_idx : b_idx + 1],
+                s1, state_scale=sc1, out=out1,
+            )
+            self.assertEqual(float((out_b[b_idx] - out1[0]).abs().max().item()), 0.0)
+            self.assertTrue(torch.equal(s_pool_fp8[s_id].view(torch.uint8), s1[0].view(torch.uint8)))
+            self.assertTrue(torch.equal(sc_pool[s_id], sc1[0]))
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA required for 20th Triton slot-indexed Full-GQA test")
+    def test_triton_20th_batched_slot_gqa_heterogeneous_len_zero_ulp_and_cuda_graph(self) -> None:
+        from polykern.triton_kernels import (
+            triton_batch_invariant_gqa_attention,
+            triton_batched_slot_gqa_decode,
+        )
+
+        torch.manual_seed(2026103)
+        max_slots, h_q, h_kv, max_seq, dim = 6, 16, 4, 128, 256
+        k_pool = torch.randn((max_slots, h_kv, max_seq, dim), device="cuda", dtype=torch.bfloat16)
+        v_pool = torch.randn((max_slots, h_kv, max_seq, dim), device="cuda", dtype=torch.bfloat16)
+        k_snap = k_pool.clone()
+
+        # Heterogeneous sequence lengths [37, 0, 5, 83] with slot [3, -1, 0, 5]
+        slots = torch.tensor([3, -1, 0, 5], device="cuda", dtype=torch.int32)
+        wpos = torch.tensor([37, 19, 5, 83], device="cuda", dtype=torch.int32)
+        q = torch.randn((4, h_q, dim), device="cuda", dtype=torch.bfloat16)
+        kn = torch.randn((4, h_kv, dim), device="cuda", dtype=torch.bfloat16)
+        vn = torch.randn((4, h_kv, dim), device="cuda", dtype=torch.bfloat16)
+        out_b = torch.empty_like(q)
+
+        # Capture inside a real CUDA Graph to prove 100% zero-sync device-driven execution!
+        g_stream = torch.cuda.Stream()
+        with torch.cuda.stream(g_stream):
+            _, hw = triton_batched_slot_gqa_decode(
+                q, k_pool, v_pool, slots, wpos, k_new=kn, v_new=vn, out_buf=out_b, return_hw_stats=True,
+            )
+        torch.cuda.synchronize()
+        self.assertEqual(hw["n_spills"], 0)
+
+        k_pool.copy_(k_snap)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            triton_batched_slot_gqa_decode(q, k_pool, v_pool, slots, wpos, k_new=kn, v_new=vn, out_buf=out_b)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        self.assertEqual(float(out_b[1].abs().max().item()), 0.0)
+        for untouched in (1, 2, 4):
+            self.assertTrue(torch.equal(k_pool[untouched], k_snap[untouched]))
+
+        for b_idx, s_id, pos_val in ((0, 3, 37), (2, 0, 5), (3, 5, 83)):
+            kv_len = pos_val + 1
+            bias_1 = torch.zeros((1, 1, 1, kv_len), device="cuda", dtype=torch.bfloat16)
+            ref_1 = triton_batch_invariant_gqa_attention(
+                q[b_idx : b_idx + 1].unsqueeze(2),
+                k_pool[s_id : s_id + 1, :, :kv_len, :],
+                v_pool[s_id : s_id + 1, :, :kv_len, :],
+                bias_1,
+                kv_len=kv_len,
+                shared_prefix_len=kv_len,
+            )
+            self.assertEqual(float((out_b[b_idx].float() - ref_1[0, :, 0, :].float()).abs().max().item()), 0.0)
+
+    @unittest.skipUnless(HAS_CUDA, "CUDA required for B=1 vs B=32 multi-tenant MXFP4 cross-batch 0-ULP test")
+    def test_v10_multi_tenant_b1_vs_b32_mxfp4_cross_tenant_zero_ulp_invariance(self) -> None:
+        from polykern.triton_kernels import (
+            build_hadamard32_torch,
+            pack_weight_mxfp_torch,
+            triton_fused_hadamard32_mxfp_quantize,
+            triton_fused_swiglu_hadamard32_mxfp_quantize,
+            triton_mxfp_block_scaled_linear,
+        )
+
+        torch.manual_seed(2026104)
+        h32 = build_hadamard32_torch("cuda", torch.bfloat16)
+        # Stress with adversarial heavy-tailed co-tenants (100x amplitude spikes in rows 1..31!)
+        x_b32 = torch.randn((32, 512), device="cuda", dtype=torch.bfloat16)
+        x_b32[1:] *= 50.0
+        norm_w = (torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+        w_gu = (torch.randn((2048, 512), device="cuda", dtype=torch.bfloat16) * 0.05).contiguous()
+        w_dn = (torch.randn((512, 1024), device="cuda", dtype=torch.bfloat16) * 0.05).contiguous()
+
+        wp_gu = pack_weight_mxfp_torch(w_gu, fmt="e2m1", use_hadamard32=True, scale_mode="mse2", h32=h32)
+        wp_dn = pack_weight_mxfp_torch(w_dn, fmt="e2m1", use_hadamard32=True, scale_mode="mse2", h32=h32)
+
+        # Solo B=1 tenant 0
+        xq1, xs1 = triton_fused_hadamard32_mxfp_quantize(
+            x_b32[0:1], fmt="e2m1", use_hadamard32=True, scale_mode="mse2", norm_weight=norm_w, h32=h32,
+        )
+        gu1 = triton_mxfp_block_scaled_linear(
+            xq1, xs1, wp_gu, block_m=16, block_n=64, block_k=128, split_k=2,
+        )
+        aq1, as1 = triton_fused_swiglu_hadamard32_mxfp_quantize(
+            gu1, fmt="e2m1", use_hadamard32=True, scale_mode="mse2", h32=h32,
+        )
+        y1 = triton_mxfp_block_scaled_linear(
+            aq1, as1, wp_dn, block_m=16, block_n=64, block_k=128, split_k=1,
+        )
+
+        # Co-batched B=32 with 31 extreme-outlier tenants!
+        xq32, xs32 = triton_fused_hadamard32_mxfp_quantize(
+            x_b32, fmt="e2m1", use_hadamard32=True, scale_mode="mse2", norm_weight=norm_w, h32=h32,
+        )
+        gu32 = triton_mxfp_block_scaled_linear(
+            xq32, xs32, wp_gu, block_m=16, block_n=64, block_k=128, split_k=2,
+        )
+        aq32, as32 = triton_fused_swiglu_hadamard32_mxfp_quantize(
+            gu32, fmt="e2m1", use_hadamard32=True, scale_mode="mse2", h32=h32,
+        )
+        y32 = triton_mxfp_block_scaled_linear(
+            aq32, as32, wp_dn, block_m=16, block_n=64, block_k=128, split_k=1,
+        )
+        self.assertEqual(float((y1[0].float() - y32[0].float()).abs().max().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

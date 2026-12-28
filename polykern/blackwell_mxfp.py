@@ -557,3 +557,210 @@ def audit_e2m1_threshold_chaos_amplification_np(
         mxfp4_output_rmse_drift=fp4_drift,
         chaos_amplification_vs_bf16_x=float(fp4_drift / max(bf16_drift, 1e-12)),
     )
+
+
+@dataclass(frozen=True)
+class ContinuousBatchingHybridRooflinePoint:
+    """Single batch-size operating point for Hybrid `Gated-DeltaNet + GQA` `MXFP` continuous batching (`v1.0`)."""
+
+    batch_size: int
+    weight_bytes: int
+    recurrent_state_pool_bytes: int
+    recurrent_rw_bytes_per_step: int
+    gqa_kv_read_bytes_per_step: int
+    total_dram_bytes_per_step: int
+    fits_recurrent_in_l2: bool
+    predicted_step_ms: float
+    predicted_total_tok_per_s: float
+    weight_amortization_gain_vs_b1_x: float
+
+
+@dataclass(frozen=True)
+class ContinuousBatchingHybridRooflineReport:
+    """Two-regime (`Weight-Amortization` -> `96 MiB L2 Recurrent Spill`) roofline report for Hybrid serving."""
+
+    weight_label: str
+    state_format: Literal["fp32", "bf16", "fp8_per_col"]
+    per_slot_recurrent_mib: float
+    max_l2_resident_batch: int
+    max_slots_in_1gib_pool: int
+    fp8_vs_fp32_state_compression_x: float
+    points: Tuple[ContinuousBatchingHybridRooflinePoint, ...]
+
+
+@dataclass(frozen=True)
+class AdaptiveBatchMTPOperatingPoint:
+    """Analytical `(Batch B, Native MTP Draft K)` crossover operating point on `Blackwell sm_120`."""
+
+    batch_size: int
+    recommended_draft_k: int
+    expected_accepted_tokens_per_req: float
+    predicted_greedy_k0_tok_per_s: float
+    predicted_best_tok_per_s: float
+    mtp_gain_over_k0_x: float
+
+
+def _per_slot_deltanet_and_conv_bytes(
+    state_format: Literal["fp32", "bf16", "fp8_per_col"],
+    num_deltanet_layers: int = 24,
+    h_v: int = 32,
+    d_k: int = 128,
+    d_v: int = 128,
+    conv_channels: int = 8192,
+) -> int:
+    conv_bytes = int(num_deltanet_layers) * int(conv_channels) * 3 * 2  # BF16 3-tap conv_state
+    mat_elems = int(h_v) * int(d_k) * int(d_v)
+    if state_format == "fp32":
+        rec_bytes = int(num_deltanet_layers) * mat_elems * 4
+    elif state_format == "bf16":
+        rec_bytes = int(num_deltanet_layers) * mat_elems * 2
+    elif state_format == "fp8_per_col":
+        # 1B float8_e4m3fn + 4B float32 per-column scale [H_v, D_v]
+        rec_bytes = int(num_deltanet_layers) * (mat_elems + int(h_v) * int(d_v) * 4)
+    else:
+        raise ValueError(f"Unsupported state_format={state_format}")
+    return rec_bytes + conv_bytes
+
+
+def analyze_blackwell_hybrid_continuous_batching_roofline(
+    weight_gib: float = 3.92,
+    weight_label: str = "MXFP4-3.92GiB",
+    state_format: Literal["fp32", "bf16", "fp8_per_col"] = "fp8_per_col",
+    batch_sizes: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
+    seq_len: int = 128,
+    l2_cache_mib: float = 96.0,
+    dram_bw_gbps: float = 1080.0,
+    l2_bw_gbps: float = 2050.0,
+    launch_floor_ms: float = 2.10,
+    per_row_compute_ms: float = 0.14,
+    num_deltanet_layers: int = 24,
+    num_gqa_layers: int = 8,
+    h_kv: int = 4,
+    gqa_head_dim: int = 256,
+) -> ContinuousBatchingHybridRooflineReport:
+    """Closed-form multi-tenant continuous-batching roofline for 32-layer Hybrid `Qwen3.5-9B` on Blackwell."""
+    if not batch_sizes:
+        raise ValueError("batch_sizes must be non-empty")
+    gib = float(1024 ** 3)
+    mib = float(1024 ** 2)
+    w_bytes = int(round(weight_gib * gib))
+    l2_bytes = int(round(l2_cache_mib * mib))
+
+    slot_bytes = _per_slot_deltanet_and_conv_bytes(
+        state_format=state_format,
+        num_deltanet_layers=num_deltanet_layers,
+    )
+    fp32_slot_bytes = _per_slot_deltanet_and_conv_bytes(
+        state_format="fp32",
+        num_deltanet_layers=num_deltanet_layers,
+    )
+    max_l2_b = max(l2_bytes // max(slot_bytes, 1), 0)
+    max_1gib_slots = int(gib) // max(slot_bytes, 1)
+
+    pts: List[ContinuousBatchingHybridRooflinePoint] = []
+    b1_tps: Optional[float] = None
+    for bsz in batch_sizes:
+        if bsz <= 0:
+            raise ValueError(f"batch_size must be positive, got {bsz}")
+        rec_pool = int(bsz) * slot_bytes
+        rec_rw = 2 * rec_pool
+        gqa_kv_bytes = int(bsz) * int(num_gqa_layers) * 2 * int(h_kv) * int(gqa_head_dim) * 2 * int(seq_len + 1)
+        fits_l2 = rec_pool <= l2_bytes
+
+        # Model weights (`3.92–7.62 GiB`) always stream from GDDR7; recurrent state hits 2 TB/s L2 while pool <= 96 MiB,
+        # and spills excess R+W traffic directly to GDDR7 above the 96 MiB phase transition!
+        if fits_l2:
+            dram_bytes = w_bytes + gqa_kv_bytes
+            rec_time_ms = (rec_rw / (l2_bw_gbps * 1e9)) * 1e3
+        else:
+            l2_portion = 2 * l2_bytes
+            spill_portion = max(rec_rw - l2_portion, 0)
+            dram_bytes = w_bytes + gqa_kv_bytes + spill_portion
+            rec_time_ms = (l2_portion / (l2_bw_gbps * 1e9) + spill_portion / (dram_bw_gbps * 1e9)) * 1e3
+
+        weight_and_kv_ms = ((w_bytes + gqa_kv_bytes) / (dram_bw_gbps * 1e9)) * 1e3
+        step_ms = launch_floor_ms + weight_and_kv_ms + rec_time_ms + per_row_compute_ms * float(bsz)
+        tps = (float(bsz) * 1000.0) / step_ms
+        if b1_tps is None:
+            b1_tps = tps / float(bsz)
+        pts.append(
+            ContinuousBatchingHybridRooflinePoint(
+                batch_size=int(bsz),
+                weight_bytes=w_bytes,
+                recurrent_state_pool_bytes=rec_pool,
+                recurrent_rw_bytes_per_step=rec_rw,
+                gqa_kv_read_bytes_per_step=gqa_kv_bytes,
+                total_dram_bytes_per_step=dram_bytes,
+                fits_recurrent_in_l2=fits_l2,
+                predicted_step_ms=step_ms,
+                predicted_total_tok_per_s=tps,
+                weight_amortization_gain_vs_b1_x=float(tps / max(b1_tps, 1e-12)),
+            )
+        )
+
+    return ContinuousBatchingHybridRooflineReport(
+        weight_label=weight_label,
+        state_format=state_format,
+        per_slot_recurrent_mib=float(slot_bytes) / mib,
+        max_l2_resident_batch=int(max_l2_b),
+        max_slots_in_1gib_pool=int(max_1gib_slots),
+        fp8_vs_fp32_state_compression_x=float(fp32_slot_bytes) / float(slot_bytes),
+        points=tuple(pts),
+    )
+
+
+def recommend_continuous_batch_mtp_mode(
+    batch_sizes: Sequence[int] = (1, 2, 4, 8, 16, 32),
+    draft_acceptance_alpha: float = 0.78,
+    max_draft_k: int = 3,
+    base_weight_step_ms: float = 6.20,
+    per_effective_row_ms: float = 0.24,
+    mtp_draft_step_base_ms: float = 1.05,
+    mtp_draft_per_batch_ms: float = 0.16,
+) -> Tuple[AdaptiveBatchMTPOperatingPoint, ...]:
+    """Solve optimal `(Batch B, MTP Draft K*)` showing `K* >= 1` at `B=1..4` and `K* = 0` at high `B`."""
+    if not (0.0 <= draft_acceptance_alpha <= 1.0):
+        raise ValueError(f"draft_acceptance_alpha={draft_acceptance_alpha} must be in [0, 1]")
+    out: List[AdaptiveBatchMTPOperatingPoint] = []
+    for bsz in batch_sizes:
+        best_k = 0
+        best_tps = -1.0
+        best_acc = 1.0
+        k0_tps = 0.0
+        for k_draft in range(0, max_draft_k + 1):
+            if k_draft == 0:
+                exp_tok = 1.0
+            elif abs(1.0 - draft_acceptance_alpha) < 1e-9:
+                exp_tok = float(k_draft + 1)
+            else:
+                exp_tok = (1.0 - (draft_acceptance_alpha ** (k_draft + 1))) / (1.0 - draft_acceptance_alpha)
+
+            m_eff = bsz * (1 + k_draft)
+            # Tensor-Core m16n8k64 wave boundary penalty when m_eff > 16:
+            wave_tiles = math.ceil(m_eff / 16.0)
+            tile_penalty_ms = 0.55 * max(wave_tiles - 1, 0)
+            draft_ms = (
+                float(k_draft) * (mtp_draft_step_base_ms + mtp_draft_per_batch_ms * float(bsz))
+                if k_draft > 0
+                else 0.0
+            )
+            step_ms = base_weight_step_ms + per_effective_row_ms * float(m_eff) + tile_penalty_ms + draft_ms
+            tps = (float(bsz) * exp_tok * 1000.0) / step_ms
+            if k_draft == 0:
+                k0_tps = tps
+            if tps > best_tps:
+                best_tps = tps
+                best_k = k_draft
+                best_acc = exp_tok
+
+        out.append(
+            AdaptiveBatchMTPOperatingPoint(
+                batch_size=int(bsz),
+                recommended_draft_k=best_k,
+                expected_accepted_tokens_per_req=best_acc,
+                predicted_greedy_k0_tok_per_s=k0_tps,
+                predicted_best_tok_per_s=best_tps,
+                mtp_gain_over_k0_x=float(best_tps / max(k0_tps, 1e-12)),
+            )
+        )
+    return tuple(out)

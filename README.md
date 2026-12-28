@@ -1,6 +1,6 @@
 # Polymorphic Kernel Lab
 
-First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`19` handwritten kernel families, `48/48` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
+First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`20` handwritten kernel families, `54/54` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
 
 1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
    * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
@@ -32,6 +32,9 @@ First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`19` handwritten k
 10. **18th Fused `SwiGLU+H32+MXFP` Kernel, 19th `0-ULP` Topology- & Batch-Invariant Speculative Engine (`192/192` Bit-Exact `MXFP4` Parity) & `5.40 GiB` Pareto `MXFP4+MXFP8` (`skip-K`) ([`BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md`](results/blackwell-mxfp-v09/BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md))**:
    * **Defeating 4-Bit `E2M1` Threshold Chaos (`68/192 -> 192/192 = 100%` Bit-Exact Parity) & 18th/19th Triton Kernels (`48/48` Tests, `0` Spills)**: Exposes how tiny upstream `M=1` vs `M=6` floating-point non-associativity gets discontinuously amplified across 7 `E2M1` mid-tread thresholds (`1.9453` Step-0 logit drift, collapsing non-invariant 4-bit speculative parity to `68/192`). Our **18th** 2D-parallel fused `SwiGLU + H_32 + MSE2-MXFP` kernel (`40 regs / 0 spills`, **`4.53x–4.97x` faster**: `20.59 -> 4.14 µs`) and **19th** topology- & batch-invariant kernel suite (`triton_batch_invariant_causal_conv1d_silu` [`3.77x` faster], `small_linear`, `gqa_attention` with masked identity no-ops, and `rmsnorm` + left-associative Split-K) eliminate **100% of `M=1` vs `M=6` drift (`0.000000` ULP)**, restoring **`192/192` (`100.0%`) lossless greedy equivalence** across uniform `MXFP4` (**`183.17 tok/s`, peak `207.50`**), `Pareto-SweetSpot` (**`177.63 tok/s`, peak `203.01`**), and `MXFP8` (**`163.73 tok/s`, peak `172.08`**)!
    * **Real `Qwen3.5-9B` (`225` Matrices) Kurtosis Census & `5.40 GiB` `Pareto-SweetSpot`**: Measures `24x–30x` fourth-moment kurtosis suppression under $H_{32}$ (`1,308.3 -> 43.2`, `SwiGLU down_proj` `803.1 -> 28.4`, `lm_head` `20.1 -> 3.60`). Routing heavy-tailed `mlp.down_proj` + residual/vocab readouts (`out_proj`, `o_proj`, `lm_head`) to homogeneous `MXFP8` (`mxf8f6f4.block_scale`) while keeping the `RMSNorm`-bounded bulk in homogeneous `MXFP4` (`mxf4nvf4.block_scale`) reaches **`31/32` (`96.88%`) Top-1 & `32/32` (`100%`) Top-5 agreement with `BF16`** at **`5.40 GiB` (`2.82x` compression)** and **`177.63–203.01 tok/s`**!
+11. **`v1.0` Milestone — 20th Handwritten Slot-Pool Continuous-Batching Triton Kernel Suite, `2,590–2,660 tok/s` Single-Card `Qwen3.5-9B` Blackwell Scaling & `0-ULP` Multi-Tenant Determinism ([`BLACKWELL_CONTINUOUS_BATCHING_V10.md`](results/blackwell-mxfp-v10/BLACKWELL_CONTINUOUS_BATCHING_V10.md))**:
+   * **Defeating Multi-Tenant Continuous-Batching Nondeterminism in 4-Bit `MXFP4` (`20.98` Logit Drift & `69/128` Collapse $\to$ `0.00000000` `0-ULP` & `128/128 = 100%` Bit-Exact) & 20th Triton Kernel Suite (`54/54` Tests, `0` Spills)**: Standard heterogeneous-length multi-tenant batching (`B=1` solo vs `B=16` co-batched) drifts by `2.78` at Step 0 and `20.98` over 32 steps under 4-bit `E2M1` threshold chaos (`69/128` greedy parity). Our **20th** slot-indexed kernel suite (`triton_batched_slot_causal_conv1d_silu_step` [`34 regs / 0 spills`], `triton_batched_slot_deltanet_recurrent_step` [`56 regs / 0 spills` for `Per-Column FP8`, **`3.88x` state compression** & **`1.20x` speedup** past the `96 MiB` L2 cliff, `63/64 = 98.4%` Top-1 match vs `FP32` pool], and zero-sync `triton_batched_slot_gqa_decode` [`64 regs / 0 spills`] with `slot_id < 0` `CUDA Graph` dummy-slot no-ops) + `BLOCK_M=16` cubin-locked `mxf4nvf4.block_scale` drives `B=1 vs B=16` (`50x` adversarial co-tenants + heterogeneous lengths + dummy slots) max `248K`-vocab logit error to **`0.00000000` (`0` ULP)** and **`128/128` (`100.0%`) bit-exact greedy parity**!
+   * **`2,590.1–2,659.8 tok/s` Single-Card `Qwen3.5-9B` `CUDA Graph` Scaling (`19.18x–20.01x` over `B=1`)**: Amortizing `3.92 GiB` `m16n8k64.kind::mxf4nvf4.block_scale` weight reads across `B = 1 -> 16 -> 32` concurrent slots on a single `48 GB` `RTX PRO 5000 Blackwell` increases step latency by just `+30.6%` at `B=16` (`7.41 -> 9.67 ms`, **`1,654.5 tok/s`**, `103.4 tok/s/user`) and reaches **`2,590.11 tok/s` (`19.18x`, `688.0 MiB` 32-slot Hybrid `FP8` State Pool = `4.59 GiB` total VRAM; `2,659.83 tok/s` w/ `FP32` pool)**, **`2,249.16 tok/s` (`19.32x`)** in our **`5.40 GiB` `Pareto-SweetSpot` (`31/32` Top-1)**, and **`1,918.23 tok/s` (`20.01x`)** in `7.62 GiB` `MXFP8`!
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -60,7 +63,7 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 19 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, Fused SwiGLU & 0-ULP Batch-Invariant)
+    triton_kernels.py      # 20 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, Fused SwiGLU, 0-ULP & Slot-Pool)
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
     plasd.py               # Identity-Gauge Ridge Procrustes (Plato's Key), MSA2 Shared-KV router & dual-stream model
     qwen_l20_study.py      # Real Qwen2.5-1.5B-Instruct 28-layer transplant, 8K passkey & PCIe dual-stream runner
@@ -77,7 +80,11 @@ polymorphic-kernel-lab/
     blackwell_mxfp.py      # OCP MXFP4 (E2M1+UE8M0) deadband, H_32+MSE2, kurtosis/Pareto solver & E2M1 threshold chaos
     blackwell_mxfp_v08_study.py # Blackwell sm_120 PTX audit, FlashInfer 0.7.6 128K & 32L Qwen3.5-9B MXFP4/MXFP8 CUDA Graph
     blackwell_mxfp_v09_study.py # 18th Fused SwiGLU, 19th 0-ULP Batch-Invariant 192/192 MXFP4 parity & 5.40GiB Pareto study
+    blackwell_mxfp_v10_study.py # 20th Slot-Pool Hybrid Continuous-Batching (2,590-2,660 tok/s) & B=1 vs B=16 0-ULP Determinism
   results/
+    blackwell-mxfp-v10/
+      blackwell_mxfp_v10.json # Persisted Blackwell sm_120 20th Slot-Pool kernels, B=1..32 scaling & 128/128 0-ULP telemetry
+      BLACKWELL_CONTINUOUS_BATCHING_V10.md # Multi-tenant 2,590+ tok/s scaling, 96 MiB L2 crossover & 0-ULP determinism report
     blackwell-mxfp-v09/
       blackwell_mxfp_v09.json # Persisted Blackwell sm_120 18th/19th kernels, kurtosis census, Pareto KL & 192/192 parity
       BLACKWELL_PARETO_AND_BATCH_INVARIANT_V09.md # Defeating 4-bit speculative chaos & 5.40 GiB Pareto Qwen3.5-9B report
@@ -108,7 +115,7 @@ polymorphic-kernel-lab/
     test_pmst_and_flashinfer.py # Prefix-trie multiplexing, 2D ancestor mask, lossless hedge rescue & 10th fused kernel parity
     test_moe_and_paged_tree.py # 1-int32 bitmask, W4A16-G32 roundtrip, Cauchy-Schwarz 4-Gauge & 11th-13th GPU kernel parity
     test_deltanet_mtp_and_blackwell.py # Zero-Clone DeltaNet tree walk, FP8 col state, Output-Gate audit & 14th-15th GPU parity
-    test_blackwell_mxfp.py # UE8M0 deadband, H_32+MSE2, kurtosis Pareto, E2M1 chaos & 16th-19th zero-spill/0-ULP kernels
+    test_blackwell_mxfp.py # UE8M0 deadband, H_32+MSE2, kurtosis Pareto, E2M1 chaos & 16th-20th zero-spill/0-ULP kernels
 ```
 
 ## Quick Start
