@@ -5656,3 +5656,347 @@ def triton_engram_multi_hash_gated_inject(
     if return_hw_stats:
         return h_out, alpha_out, _extract_kernel_hw_stats(ck)
     return h_out, alpha_out
+
+
+# ============================================================================
+# 16. 26th Handwritten Zero-Spill Triton Kernel Family (`v1.3`):
+#     GQA-Grouped Tensor-Core `tl.dot` + Split-K Cross-Layer 2KB-INT4 Decode
+#     - Eliminates Kernel #24's three bottlenecks:
+#         1) 16x redundant C_packed reads across query heads (BLOCK_H=16)
+#         2) Scalar CUDA-Core `tl.sum` (replaced by zero-reshape even/odd
+#            Tensor-Core `tl.dot` m16n8k16)
+#         3) Single-wave SM starvation (adds deterministic left-associative Split-K)
+# ============================================================================
+
+
+@triton.jit
+def cross_layer_2kb_int4_tensorcore_gqa_stage1_kernel(
+    Q_abs_ptr,        # [B, H_q, SLICE_DIM]
+    C_packed_ptr,     # [B, T, D_LAT // 2] uint8
+    C_scale_ptr,      # [B, T, D_LAT // 32] fp16/fp32
+    Q_rope_ptr,       # [B, H_q, ROPE_DIM] (unused if not HAS_ROPE_TAIL)
+    K_rope_ptr,       # [B, H_kv, T, ROPE_DIM] (unused if not HAS_ROPE_TAIL)
+    Part_out_ptr,     # [B, H_q, SPLIT_K, SLICE_DIM] fp32 (or Out [B, H_q, SLICE_DIM] if SPLIT_K == 1)
+    Part_lse_ptr,     # [B, H_q, SPLIT_K] fp32 (unused if SPLIT_K == 1)
+    T,
+    half_d,
+    num_groups,
+    k_byte_base,
+    v_byte_base,
+    k_group_base,
+    v_group_base,
+    sm_scale,
+    split_chunk,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    SLICE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    HAS_ROPE_TAIL: tl.constexpr,
+):
+    """26th kernel (Stage 1): GQA-grouped Tensor-Core INT4 latent decode (`0` spills, Triton 3.2/3.9)."""
+    pid_b = tl.program_id(0)
+    pid_hg = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    PACKED_HALF: tl.constexpr = SLICE_DIM // 2
+    offs_lh = tl.arange(0, BLOCK_H)
+    offs_half = tl.arange(0, PACKED_HALF)
+
+    if HAS_ROPE_TAIL:
+        REP: tl.constexpr = H_Q // H_KV
+        SUB_TILES: tl.constexpr = (REP + BLOCK_H - 1) // BLOCK_H
+        kv_h = pid_hg // SUB_TILES
+        sub_id = pid_hg % SUB_TILES
+        offs_local = sub_id * BLOCK_H + offs_lh
+        h_mask = offs_local < REP
+        offs_h = kv_h * REP + offs_local
+    else:
+        offs_h = pid_hg * BLOCK_H + offs_lh
+        h_mask = offs_h < H_Q
+        kv_h = 0
+
+    split_start = pid_sk * split_chunk
+    split_end = tl.minimum(split_start + split_chunk, T)
+
+    # Empty split guard: avoid `-inf - (-inf) = NaN` in Split-K reduction!
+    if split_start >= T:
+        if SPLIT_K > 1:
+            lse_off = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * SPLIT_K + pid_sk
+            tl.store(Part_lse_ptr + lse_off, tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32), mask=h_mask)
+            out_base = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * (SPLIT_K * SLICE_DIM) + pid_sk * SLICE_DIM
+            zero_half = tl.zeros((BLOCK_H, PACKED_HALF), dtype=tl.float32)
+            tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2)[None, :], zero_half, mask=h_mask[:, None])
+            tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2 + 1)[None, :], zero_half, mask=h_mask[:, None])
+        return
+
+    q_base = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * SLICE_DIM
+    q_even = tl.load(
+        Q_abs_ptr + q_base[:, None] + (offs_half * 2)[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+    ).to(tl.float32).to(tl.bfloat16)
+    q_odd = tl.load(
+        Q_abs_ptr + q_base[:, None] + (offs_half * 2 + 1)[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+    ).to(tl.float32).to(tl.bfloat16)
+
+    if HAS_ROPE_TAIL:
+        offs_r = tl.arange(0, ROPE_DIM)
+        qr_base = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * ROPE_DIM
+        qr_tile = tl.load(
+            Q_rope_ptr + qr_base[:, None] + offs_r[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(tl.float32).to(tl.bfloat16)
+        kr_base = (pid_b.to(tl.int64) * H_KV + kv_h.to(tl.int64)) * T.to(tl.int64) * ROPE_DIM
+
+    k_b_idx = (k_byte_base + offs_half) % half_d
+    v_b_idx = (v_byte_base + offs_half) % half_d
+    k_g_idx = (k_group_base + (offs_half // 16)) % num_groups
+    v_g_idx = (v_group_base + (offs_half // 16)) % num_groups
+
+    half_d_i64 = half_d.to(tl.int64)
+    num_g_i64 = num_groups.to(tl.int64)
+    cp_batch_base = pid_b.to(tl.int64) * T.to(tl.int64) * half_d_i64
+    cs_batch_base = pid_b.to(tl.int64) * T.to(tl.int64) * num_g_i64
+
+    m_i = tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc_even = tl.zeros((BLOCK_H, PACKED_HALF), dtype=tl.float32)
+    acc_odd = tl.zeros((BLOCK_H, PACKED_HALF), dtype=tl.float32)
+
+    for t0 in range(split_start, split_end, BLOCK_T):
+        offs_t = t0 + tl.arange(0, BLOCK_T)
+        t_mask = offs_t < split_end
+        ot_i64 = offs_t.to(tl.int64)
+
+        b_k = tl.load(
+            C_packed_ptr + cp_batch_base + ot_i64[:, None] * half_d_i64 + k_b_idx[None, :],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        # Always upcast fp16 scale -> fp32 before bf16 to stay safe on Triton 3.2 Ada sm_89!
+        sc_k = tl.load(
+            C_scale_ptr + cs_batch_base + ot_i64[:, None] * num_g_i64 + k_g_idx[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        k_even = (((b_k & 15) - 8).to(tl.float32) * sc_k).to(tl.bfloat16)
+        k_odd = ((((b_k >> 4) & 15) - 8).to(tl.float32) * sc_k).to(tl.bfloat16)
+
+        scores = tl.dot(q_even, tl.trans(k_even))
+        scores = tl.dot(q_odd, tl.trans(k_odd), scores)
+
+        if HAS_ROPE_TAIL:
+            kr = tl.load(
+                K_rope_ptr + kr_base + ot_i64[:, None] * ROPE_DIM + offs_r[None, :],
+                mask=t_mask[:, None],
+                other=0.0,
+            ).to(tl.float32).to(tl.bfloat16)
+            scores = tl.dot(qr_tile, tl.trans(kr), scores)
+
+        scores = tl.where(t_mask[None, :], scores * sm_scale, -1.0e20)
+
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(t_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        # Load & dequantize V only after K registers die to keep pressure well below spill cliff
+        b_v = tl.load(
+            C_packed_ptr + cp_batch_base + ot_i64[:, None] * half_d_i64 + v_b_idx[None, :],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        sc_v = tl.load(
+            C_scale_ptr + cs_batch_base + ot_i64[:, None] * num_g_i64 + v_g_idx[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        v_even = (((b_v & 15) - 8).to(tl.float32) * sc_v).to(tl.bfloat16)
+        v_odd = ((((b_v >> 4) & 15) - 8).to(tl.float32) * sc_v).to(tl.bfloat16)
+
+        p_bf16 = p.to(tl.bfloat16)
+        acc_even = tl.dot(p_bf16, v_even, acc_even * alpha[:, None])
+        acc_odd = tl.dot(p_bf16, v_odd, acc_odd * alpha[:, None])
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    out_even = acc_even * inv_l[:, None]
+    out_odd = acc_odd * inv_l[:, None]
+
+    if SPLIT_K == 1:
+        out_base = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * SLICE_DIM
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2)[None, :], out_even, mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2 + 1)[None, :], out_odd, mask=h_mask[:, None])
+    else:
+        lse_val = m_i + tl.log(tl.maximum(l_i, 1.0e-30))
+        lse_off = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * SPLIT_K + pid_sk
+        tl.store(Part_lse_ptr + lse_off, lse_val, mask=h_mask)
+        out_base = (pid_b.to(tl.int64) * H_Q + offs_h.to(tl.int64)) * (SPLIT_K * SLICE_DIM) + pid_sk * SLICE_DIM
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2)[None, :], out_even, mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2 + 1)[None, :], out_odd, mask=h_mask[:, None])
+
+
+@triton.jit
+def cross_layer_2kb_int4_splitk_reduce_kernel(
+    Part_out_ptr,     # [B, H_q, SPLIT_K, SLICE_DIM] fp32
+    Part_lse_ptr,     # [B, H_q, SPLIT_K] fp32
+    Out_ptr,          # [B, H_q, SLICE_DIM] fp32
+    H_Q: tl.constexpr,
+    SLICE_DIM: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """26th kernel (Stage 2): Deterministic left-associative Split-K Online-Softmax reduction."""
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_d = tl.arange(0, SLICE_DIM)
+
+    bh = pid_b.to(tl.int64) * H_Q + pid_h.to(tl.int64)
+    lse_base = bh * SPLIT_K
+    po_base = bh * (SPLIT_K * SLICE_DIM)
+
+    m_i = -1.0e30
+    l_i = 0.0
+    acc = tl.zeros((SLICE_DIM,), dtype=tl.float32)
+
+    for ks in range(0, SPLIT_K):
+        lse_k = tl.load(Part_lse_ptr + lse_base + ks)
+        is_valid = lse_k > -1.0e29
+        m_new = tl.where(is_valid, tl.maximum(m_i, lse_k), m_i)
+        alpha = tl.where(is_valid, tl.exp(m_i - m_new), 1.0)
+        w_k = tl.where(is_valid, tl.exp(lse_k - m_new), 0.0)
+        val_k = tl.load(Part_out_ptr + po_base + ks * SLICE_DIM + offs_d)
+        acc = tl.where(is_valid, acc * alpha + val_k * w_k, acc)
+        l_i = tl.where(is_valid, l_i * alpha + w_k, l_i)
+        m_i = m_new
+
+    out_val = acc * (1.0 / tl.maximum(l_i, 1.0e-30))
+    tl.store(Out_ptr + bh * SLICE_DIM + offs_d, out_val)
+
+
+def triton_cross_layer_2kb_int4_tensorcore_decode(
+    q_abs_k: torch.Tensor,
+    c_packed: torch.Tensor,
+    c_scale: torch.Tensor,
+    k_slice_offset: int,
+    v_slice_offset: int,
+    q_rope: Optional[torch.Tensor] = None,
+    k_rope: Optional[torch.Tensor] = None,
+    sm_scale: float = 1.0,
+    block_t: int = 64,
+    split_k: Optional[int] = None,
+    num_warps: int = 4,
+    workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 26th zero-spill Triton kernel: GQA-grouped Tensor-Core INT4 latent decode + Split-K."""
+    bsz, h_q, slice_dim = q_abs_k.shape
+    _, t_len, half_d = c_packed.shape
+    num_groups = c_scale.shape[-1]
+    if slice_dim not in (64, 128, 256):
+        raise ValueError(f"slice_dim={slice_dim} must be one of (64, 128, 256)")
+    if k_slice_offset % 32 != 0 or v_slice_offset % 32 != 0:
+        raise ValueError("k_slice_offset and v_slice_offset must be multiples of 32")
+
+    has_rope = (q_rope is not None) and (k_rope is not None)
+    if has_rope:
+        rope_dim = int(q_rope.shape[-1])
+        # Tensor Core dot requires K >= 16 and power of 2; fall back cleanly otherwise
+        if rope_dim < 16 or (rope_dim & (rope_dim - 1)) != 0:
+            return triton_cross_layer_2kb_int4_latent_decode(
+                q_abs_k, c_packed, c_scale, k_slice_offset, v_slice_offset,
+                q_rope=q_rope, k_rope=k_rope, sm_scale=sm_scale, out=out,
+                return_hw_stats=return_hw_stats,
+            )
+        h_kv = int(k_rope.shape[1])
+        rep = h_q // h_kv
+        num_hg = h_kv * triton.cdiv(rep, 16)
+        qr_arg = q_rope.contiguous()
+        kr_arg = k_rope.contiguous()
+    else:
+        h_kv = h_q
+        rope_dim = 64
+        num_hg = triton.cdiv(h_q, 16)
+        qr_arg = q_abs_k
+        kr_arg = q_abs_k
+
+    if split_k is None:
+        eff_split_k = 1 if t_len <= 256 else min(32, triton.cdiv(t_len, block_t))
+    else:
+        eff_split_k = int(split_k)
+        if eff_split_k < 1:
+            raise ValueError(f"split_k must be >= 1, got {eff_split_k}")
+
+    # Align split_chunk up to multiple of block_t for full tile efficiency
+    num_tiles = triton.cdiv(t_len, block_t)
+    split_chunk = triton.cdiv(num_tiles, eff_split_k) * block_t
+
+    if out is None:
+        out = torch.empty((bsz, h_q, slice_dim), device=q_abs_k.device, dtype=torch.float32)
+
+    if eff_split_k == 1:
+        part_out = out
+        part_lse = out
+    else:
+        if workspace is not None:
+            part_out, part_lse = workspace
+        else:
+            part_out = torch.empty((bsz, h_q, eff_split_k, slice_dim), device=q_abs_k.device, dtype=torch.float32)
+            part_lse = torch.empty((bsz, h_q, eff_split_k), device=q_abs_k.device, dtype=torch.float32)
+
+    ck1 = cross_layer_2kb_int4_tensorcore_gqa_stage1_kernel[(bsz, num_hg, eff_split_k)](
+        q_abs_k.contiguous(),
+        c_packed.contiguous(),
+        c_scale.contiguous(),
+        qr_arg,
+        kr_arg,
+        part_out,
+        part_lse,
+        t_len,
+        half_d,
+        num_groups,
+        k_slice_offset // 2,
+        v_slice_offset // 2,
+        k_slice_offset // 32,
+        v_slice_offset // 32,
+        float(sm_scale),
+        split_chunk,
+        H_Q=h_q,
+        H_KV=h_kv,
+        SLICE_DIM=slice_dim,
+        ROPE_DIM=rope_dim,
+        BLOCK_H=16,
+        BLOCK_T=block_t,
+        SPLIT_K=eff_split_k,
+        HAS_ROPE_TAIL=has_rope,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if eff_split_k > 1:
+        ck2 = cross_layer_2kb_int4_splitk_reduce_kernel[(bsz, h_q)](
+            part_out,
+            part_lse,
+            out,
+            H_Q=h_q,
+            SLICE_DIM=slice_dim,
+            SPLIT_K=eff_split_k,
+            num_warps=4,
+            num_stages=1,
+        )
+    if return_hw_stats:
+        hw = _extract_kernel_hw_stats(ck1)
+        if eff_split_k > 1:
+            hw2 = _extract_kernel_hw_stats(ck2)
+            hw["stage2_n_regs"] = hw2["n_regs"]
+            hw["stage2_n_spills"] = hw2["n_spills"]
+            hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
+        return out, hw
+    return out
+

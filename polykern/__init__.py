@@ -143,6 +143,23 @@ from polykern.frontier_v12 import (
     reference_engram_multi_hash_gated_inject_np,
     unpack_cross_layer_2kb_int4_slice_np,
 )
+from polykern.frontier_v13 import (
+    CounterfactualDistillReport,
+    InvarianceVsLikelihoodReport,
+    LoopedWSPReport,
+    MazurHolderReport,
+    PivotRLVarianceReport,
+    ResidualConceptVQReport,
+    apply_counterfactual_pmi_self_distillation_np,
+    audit_mazur_l1_bi_holder_bounds_np,
+    compute_critic_grpo_bias_variance_crossover_np,
+    embed_mazur_odd_holder_lp_to_l2_np,
+    encode_decode_residual_concept_vq_np,
+    exact_graph_reachability_np,
+    fit_invariance_vs_likelihood_probe_np,
+    run_compiled_looped_weight_space_bfs_np,
+    select_pivotrl_bifurcation_turns_np,
+)
 
 __all__ = [
     "AnalyticalBandwidthReport",
@@ -260,4 +277,19 @@ __all__ = [
     "reference_cross_layer_2kb_int4_latent_decode_np",
     "reference_engram_multi_hash_gated_inject_np",
     "unpack_cross_layer_2kb_int4_slice_np",
+    "CounterfactualDistillReport",
+    "InvarianceVsLikelihoodReport",
+    "LoopedWSPReport",
+    "MazurHolderReport",
+    "PivotRLVarianceReport",
+    "ResidualConceptVQReport",
+    "apply_counterfactual_pmi_self_distillation_np",
+    "audit_mazur_l1_bi_holder_bounds_np",
+    "compute_critic_grpo_bias_variance_crossover_np",
+    "embed_mazur_odd_holder_lp_to_l2_np",
+    "encode_decode_residual_concept_vq_np",
+    "exact_graph_reachability_np",
+    "fit_invariance_vs_likelihood_probe_np",
+    "run_compiled_looped_weight_space_bfs_np",
+    "select_pivotrl_bifurcation_turns_np",
 ]

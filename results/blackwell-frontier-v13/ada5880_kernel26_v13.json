@@ -1,0 +1,70 @@
+{
+  "meta": {
+    "gpu_name": "NVIDIA RTX 5880 Ada Generation",
+    "compute_capability": "8.9",
+    "pytorch_version": "2.6.0+cu124",
+    "triton_version": "3.2.0",
+    "unit_tests_frontier_v13": "14/14 OK (0 skipped, 0 spills, 17.521s)"
+  },
+  "Suite1_Kernel26_TensorCore_2KB_INT4": {
+    "hw_stats_k24": {
+      "n_regs": 168,
+      "n_spills": 0,
+      "shared_mem_bytes": 2112
+    },
+    "hw_stats_k26": {
+      "n_regs": 202,
+      "n_spills": 0,
+      "shared_mem_bytes": 22528,
+      "stage2_n_regs": 40,
+      "stage2_n_spills": 0
+    },
+    "benchmarks": [
+      {
+        "seq_len": 8192,
+        "shared_2kb_pool_mib": 72.0,
+        "full_28l_bf16_kv_mib": 1792.0,
+        "vram_compression_x": 24.89,
+        "k24_cold_us": 957.44,
+        "k24_warm_cg_us": 844.25,
+        "k26_cold_us": 61.44,
+        "k26_warm_cg_us": 48.78,
+        "bf16_1l_cold_us": 72.7,
+        "bf16_1l_warm_cg_us": 26.44,
+        "speedup_k26_vs_k24_cold_x": 15.58,
+        "speedup_k26_vs_k24_warm_x": 17.31,
+        "cosine_k24_vs_k26": 0.999998
+      },
+      {
+        "seq_len": 32768,
+        "shared_2kb_pool_mib": 288.0,
+        "full_28l_bf16_kv_mib": 7168.0,
+        "vram_compression_x": 24.89,
+        "k24_cold_us": 3757.06,
+        "k24_warm_cg_us": 3017.7,
+        "k26_cold_us": 184.32,
+        "k26_warm_cg_us": 147.82,
+        "bf16_1l_cold_us": 250.02,
+        "bf16_1l_warm_cg_us": 180.96,
+        "speedup_k26_vs_k24_cold_x": 20.38,
+        "speedup_k26_vs_k24_warm_x": 20.41,
+        "cosine_k24_vs_k26": 0.999998
+      },
+      {
+        "seq_len": 65536,
+        "shared_2kb_pool_mib": 576.0,
+        "full_28l_bf16_kv_mib": 14336.0,
+        "vram_compression_x": 24.89,
+        "k24_cold_us": 6906.46,
+        "k24_warm_cg_us": 6027.78,
+        "k26_cold_us": 312.32,
+        "k26_warm_cg_us": 286.88,
+        "bf16_1l_cold_us": 449.54,
+        "bf16_1l_warm_cg_us": 349.88,
+        "speedup_k26_vs_k24_cold_x": 22.11,
+        "speedup_k26_vs_k24_warm_x": 21.01,
+        "cosine_k24_vs_k26": 0.999998
+      }
+    ]
+  }
+}
