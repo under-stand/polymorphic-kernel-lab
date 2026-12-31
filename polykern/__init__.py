@@ -160,8 +160,21 @@ from polykern.frontier_v13 import (
     run_compiled_looped_weight_space_bfs_np,
     select_pivotrl_bifurcation_turns_np,
 )
+from polykern.frontier_v14 import (
+    absorbed_mla_int4_fp8_reference_np,
+    analyze_thin_matmul_roofline_vs_fmm_np,
+    audit_fisher_rao_reparameterization_invariance_np,
+    compare_1m_hybrid_kv_architectures_np,
+    decompose_vat_tacit_preference_gap_np,
+    evaluate_segmented_think_kl_dissociation_np,
+    evaluate_so3_jepa_vs_pixel_equirectangular_np,
+    fisher_rao_distance_np,
+)
+
+__version__ = "1.4.0"
 
 __all__ = [
+    "__version__",
     "AnalyticalBandwidthReport",
     "CrestFactorReport",
     "DualStreamOverlapReport",
@@ -292,4 +305,12 @@ __all__ = [
     "fit_invariance_vs_likelihood_probe_np",
     "run_compiled_looped_weight_space_bfs_np",
     "select_pivotrl_bifurcation_turns_np",
+    "absorbed_mla_int4_fp8_reference_np",
+    "analyze_thin_matmul_roofline_vs_fmm_np",
+    "audit_fisher_rao_reparameterization_invariance_np",
+    "compare_1m_hybrid_kv_architectures_np",
+    "decompose_vat_tacit_preference_gap_np",
+    "evaluate_segmented_think_kl_dissociation_np",
+    "evaluate_so3_jepa_vs_pixel_equirectangular_np",
+    "fisher_rao_distance_np",
 ]

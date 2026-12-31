@@ -6000,3 +6000,344 @@ def triton_cross_layer_2kb_int4_tensorcore_decode(
         return out, hw
     return out
 
+
+
+# ---------------------------------------------------------------------------
+# 27th Kernel Family (v1.4.0):
+#   Absorbed-MLA Group-32 INT4 Latent + Per-Token FP8/INT8 Decoupled RoPE
+#   Tensor-Core + Deterministic Left-Associative Split-K Decode
+# ---------------------------------------------------------------------------
+
+
+def quantize_absorbed_mla_int4_fp8_cache(
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    rope_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack Absorbed-MLA latent cache into Group-32 offset-8 INT4 + scaled FP8/INT8 RoPE tail.
+
+    Per-token bytes at D_c=512, D_r=64:
+      256 B (INT4 latent) + 32 B (fp16 scales) + 64 B (fp8/int8 RoPE) + 2 B (fp16 scale) = 354 B/tok.
+    """
+    bsz, t_len, d_c = c_kv.shape
+    if d_c % 128 != 0:
+        raise ValueError(f"d_c={d_c} must be a multiple of 128")
+    c_g = c_kv.reshape(bsz, t_len, d_c // 32, 32).float()
+    c_amax = c_g.abs().amax(dim=-1)
+    c_scale = torch.clamp(c_amax / 7.0, min=1e-6).to(torch.float16).contiguous()
+    q_i = torch.clamp(torch.round(c_g / c_scale.float().unsqueeze(-1)), -8.0, 7.0).to(torch.int32) + 8
+    q_flat = q_i.reshape(bsz, t_len, d_c)
+    c_packed = (q_flat[..., 0::2] | (q_flat[..., 1::2] << 4)).to(torch.uint8).contiguous()
+
+    if rope_dtype is None:
+        rope_dtype = torch.float8_e4m3fn if hasattr(torch, "float8_e4m3fn") else torch.int8
+    kr_f = k_rope.float()
+    kr_amax = kr_f.abs().amax(dim=-1)
+    if rope_dtype == torch.int8:
+        kr_scale = torch.clamp(kr_amax / 127.0, min=1e-6).to(torch.float16).contiguous()
+        kr_q = torch.clamp(torch.round(kr_f / kr_scale.float().unsqueeze(-1)), -127.0, 127.0).to(torch.int8).contiguous()
+    else:
+        kr_scale = torch.clamp(kr_amax / 448.0, min=1e-6).to(torch.float16).contiguous()
+        kr_q = torch.clamp(kr_f / kr_scale.float().unsqueeze(-1), -448.0, 448.0).to(rope_dtype).contiguous()
+    return c_packed, c_scale, kr_q, kr_scale
+
+
+@triton.jit
+def absorbed_mla_int4_fp8_tensorcore_stage1_kernel(
+    Q_nope_ptr,       # [B, H_Q, D_C] bf16/fp32
+    C_packed_ptr,     # [B, T, D_C // 2] uint8 (Group-32 offset-8 INT4)
+    C_scale_ptr,      # [B, T, D_C // 32] fp16
+    Q_rope_ptr,       # [B, H_Q, D_R] bf16/fp32
+    K_rope_q_ptr,     # [B, T, D_R] fp8_e4m3fn or int8
+    K_rope_sc_ptr,    # [B, T] fp16
+    Part_out_ptr,     # [B, H_Q, SPLIT_K, D_C] fp32 (or Out [B, H_Q, D_C] when SPLIT_K==1)
+    Part_lse_ptr,     # [B, H_Q, SPLIT_K] fp32
+    t_len,
+    sm_scale,
+    split_chunk,
+    H_Q: tl.constexpr,
+    D_C: tl.constexpr,
+    D_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """27th kernel (Stage 1): Zero-spill Absorbed-MLA INT4-latent + FP8-RoPE Tensor-Core decode.
+
+    Processes one 128-dim output latent slice per program along pid_vd to keep register pressure
+    comfortably below the spill cliff on both Blackwell sm_120 (Triton 3.6) and Ada sm_89 (Triton 3.2).
+    """
+    pid_b = tl.program_id(0)
+    pid_hv = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    num_v_slices: tl.constexpr = D_C // 128
+    pid_hg = pid_hv // num_v_slices
+    pid_vd = pid_hv % num_v_slices
+
+    t_start = pid_sk * split_chunk
+    t_end = tl.minimum(t_start + split_chunk, t_len)
+
+    offs_h = pid_hg * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H_Q
+    offs_half = tl.arange(0, 64)   # 64 packed bytes = 128 latent dims per slice
+    offs_r = tl.arange(0, D_R)
+
+    half_dc: tl.constexpr = D_C // 2
+    num_groups: tl.constexpr = D_C // 32
+
+    b_i64 = pid_b.to(tl.int64)
+    cp_batch = b_i64 * t_len * half_dc
+    cs_batch = b_i64 * t_len * num_groups
+    kr_batch = b_i64 * t_len * D_R
+    krs_batch = b_i64 * t_len
+
+    q_row_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C
+    qr_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_R
+
+    # Load Q_rope tile once (16 x 64 bf16)
+    qr_tile = tl.load(
+        Q_rope_ptr + qr_base[:, None] + offs_r[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+
+    vd_b_off = pid_vd * 64
+    vd_g_off = pid_vd * 4
+    v_b_idx = vd_b_off + offs_half
+    v_g_idx = vd_g_off + (offs_half // 16)
+
+    m_i = tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc_even = tl.zeros((BLOCK_H, 64), dtype=tl.float32)
+    acc_odd = tl.zeros((BLOCK_H, 64), dtype=tl.float32)
+
+    for t0 in range(t_start, t_end, BLOCK_T):
+        ot = t0 + tl.arange(0, BLOCK_T)
+        t_mask = ot < t_end
+        ot_i64 = ot.to(tl.int64)
+
+        scores = tl.zeros((BLOCK_H, BLOCK_T), dtype=tl.float32)
+
+        # Accumulate latent dot product in 128-dim chunks to stay well under register spill cliff
+        for cg in range(0, num_v_slices):
+            q_col_base = cg * 128
+            c_b_idx = cg * 64 + offs_half
+            c_g_idx = cg * 4 + (offs_half // 16)
+
+            q_even = tl.load(
+                Q_nope_ptr + q_row_base[:, None] + (q_col_base + offs_half * 2)[None, :],
+                mask=h_mask[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            q_odd = tl.load(
+                Q_nope_ptr + q_row_base[:, None] + (q_col_base + offs_half * 2 + 1)[None, :],
+                mask=h_mask[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+
+            b_c = tl.load(
+                C_packed_ptr + cp_batch + ot_i64[:, None] * half_dc + c_b_idx[None, :],
+                mask=t_mask[:, None],
+                other=0,
+            ).to(tl.int32)
+            sc_c = tl.load(
+                C_scale_ptr + cs_batch + ot_i64[:, None] * num_groups + c_g_idx[None, :],
+                mask=t_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+            c_even = (((b_c & 15) - 8).to(tl.float32) * sc_c).to(tl.bfloat16)
+            c_odd = ((((b_c >> 4) & 15) - 8).to(tl.float32) * sc_c).to(tl.bfloat16)
+
+            scores = tl.dot(q_even, tl.trans(c_even), scores)
+            scores = tl.dot(q_odd, tl.trans(c_odd), scores)
+
+        # Decoupled FP8/INT8 RoPE tail dot product
+        kr_raw = tl.load(
+            K_rope_q_ptr + kr_batch + ot_i64[:, None] * D_R + offs_r[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        kr_sc = tl.load(
+            K_rope_sc_ptr + krs_batch + ot_i64,
+            mask=t_mask,
+            other=0.0,
+        ).to(tl.float32)
+        kr_bf16 = (kr_raw * kr_sc[:, None]).to(tl.bfloat16)
+        scores = tl.dot(qr_tile, tl.trans(kr_bf16), scores)
+
+        scores = tl.where(t_mask[None, :], scores * sm_scale, -1.0e20)
+
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(t_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        # Load ONLY this CTA's assigned 128-dim output latent slice for PV accumulation
+        b_v = tl.load(
+            C_packed_ptr + cp_batch + ot_i64[:, None] * half_dc + v_b_idx[None, :],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        sc_v = tl.load(
+            C_scale_ptr + cs_batch + ot_i64[:, None] * num_groups + v_g_idx[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        v_even = (((b_v & 15) - 8).to(tl.float32) * sc_v).to(tl.bfloat16)
+        v_odd = ((((b_v >> 4) & 15) - 8).to(tl.float32) * sc_v).to(tl.bfloat16)
+
+        p_bf16 = p.to(tl.bfloat16)
+        acc_even = tl.dot(p_bf16, v_even, acc_even * alpha[:, None])
+        acc_odd = tl.dot(p_bf16, v_odd, acc_odd * alpha[:, None])
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    out_even = acc_even * inv_l[:, None]
+    out_odd = acc_odd * inv_l[:, None]
+
+    vd_col_off = pid_vd * 128
+    if SPLIT_K == 1:
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C + vd_col_off
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2)[None, :], out_even, mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2 + 1)[None, :], out_odd, mask=h_mask[:, None])
+    else:
+        if pid_vd == 0:
+            lse_val = m_i + tl.log(tl.maximum(l_i, 1.0e-30))
+            lse_off = (b_i64 * H_Q + offs_h.to(tl.int64)) * SPLIT_K + pid_sk
+            tl.store(Part_lse_ptr + lse_off, lse_val, mask=h_mask)
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * (SPLIT_K * D_C) + pid_sk * D_C + vd_col_off
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2)[None, :], out_even, mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (offs_half * 2 + 1)[None, :], out_odd, mask=h_mask[:, None])
+
+
+@triton.jit
+def absorbed_mla_splitk_reduce_kernel(
+    Part_out_ptr,     # [B, H_Q, SPLIT_K, D_C] fp32
+    Part_lse_ptr,     # [B, H_Q, SPLIT_K] fp32
+    Out_ptr,          # [B, H_Q, D_C] fp32
+    H_Q: tl.constexpr,
+    D_C: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """27th kernel (Stage 2): Deterministic left-associative Split-K LSE reduction (128-dim slice)."""
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_vd = tl.program_id(2)
+
+    offs_d = pid_vd * 128 + tl.arange(0, 128)
+    bh = pid_b.to(tl.int64) * H_Q + pid_h.to(tl.int64)
+    lse_base = bh * SPLIT_K
+    po_base = bh * (SPLIT_K * D_C)
+
+    m_i = -1.0e30
+    l_i = 0.0
+    acc = tl.zeros((128,), dtype=tl.float32)
+
+    for ks in range(0, SPLIT_K):
+        lse_k = tl.load(Part_lse_ptr + lse_base + ks)
+        is_valid = lse_k > -1.0e29
+        m_new = tl.where(is_valid, tl.maximum(m_i, lse_k), m_i)
+        alpha = tl.where(is_valid, tl.exp(m_i - m_new), 1.0)
+        w_k = tl.where(is_valid, tl.exp(lse_k - m_new), 0.0)
+        val_k = tl.load(Part_out_ptr + po_base + ks * D_C + offs_d)
+        acc = tl.where(is_valid, acc * alpha + val_k * w_k, acc)
+        l_i = tl.where(is_valid, l_i * alpha + w_k, l_i)
+        m_i = m_new
+
+    out_val = acc * (1.0 / tl.maximum(l_i, 1.0e-30))
+    tl.store(Out_ptr + bh * D_C + offs_d, out_val)
+
+
+def triton_absorbed_mla_int4_fp8_decode(
+    q_nope: torch.Tensor,
+    c_packed: torch.Tensor,
+    c_scale: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope_q: torch.Tensor,
+    k_rope_scale: torch.Tensor,
+    sm_scale: float = 1.0,
+    block_t: int = 64,
+    split_k: Optional[int] = None,
+    num_warps: int = 4,
+    workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 27th zero-spill Triton kernel: Absorbed-MLA INT4-latent + FP8-RoPE Tensor-Core decode."""
+    bsz, h_q, d_c = q_nope.shape
+    _, t_len, _ = c_packed.shape
+    d_r = int(q_rope.shape[-1])
+    if d_c % 128 != 0:
+        raise ValueError(f"d_c={d_c} must be a multiple of 128")
+    if d_r < 16 or (d_r & (d_r - 1)) != 0:
+        raise ValueError(f"d_r={d_r} must be a power of 2 >= 16")
+
+    if split_k is None:
+        eff_split_k = 1 if t_len <= 256 else min(16, triton.cdiv(t_len, block_t))
+    else:
+        eff_split_k = int(split_k)
+        if eff_split_k < 1:
+            raise ValueError(f"split_k must be >= 1, got {eff_split_k}")
+
+    num_tiles = triton.cdiv(t_len, block_t)
+    split_chunk = triton.cdiv(num_tiles, eff_split_k) * block_t
+    num_hg = triton.cdiv(h_q, 16)
+    num_v_slices = d_c // 128
+
+    if out is None:
+        out = torch.empty((bsz, h_q, d_c), device=q_nope.device, dtype=torch.float32)
+
+    if eff_split_k == 1:
+        part_out = out
+        part_lse = out
+    else:
+        if workspace is not None:
+            part_out, part_lse = workspace
+        else:
+            part_out = torch.empty((bsz, h_q, eff_split_k, d_c), device=q_nope.device, dtype=torch.float32)
+            part_lse = torch.empty((bsz, h_q, eff_split_k), device=q_nope.device, dtype=torch.float32)
+
+    ck1 = absorbed_mla_int4_fp8_tensorcore_stage1_kernel[(bsz, num_hg * num_v_slices, eff_split_k)](
+        q_nope.contiguous(),
+        c_packed.contiguous(),
+        c_scale.contiguous(),
+        q_rope.contiguous(),
+        k_rope_q.contiguous(),
+        k_rope_scale.contiguous(),
+        part_out,
+        part_lse,
+        t_len,
+        float(sm_scale),
+        split_chunk,
+        H_Q=h_q,
+        D_C=d_c,
+        D_R=d_r,
+        BLOCK_H=16,
+        BLOCK_T=block_t,
+        SPLIT_K=eff_split_k,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if eff_split_k > 1:
+        ck2 = absorbed_mla_splitk_reduce_kernel[(bsz, h_q, num_v_slices)](
+            part_out,
+            part_lse,
+            out,
+            H_Q=h_q,
+            D_C=d_c,
+            SPLIT_K=eff_split_k,
+            num_warps=4,
+            num_stages=1,
+        )
+    if return_hw_stats:
+        hw = _extract_kernel_hw_stats(ck1)
+        if eff_split_k > 1:
+            hw2 = _extract_kernel_hw_stats(ck2)
+            hw["stage2_n_regs"] = hw2["n_regs"]
+            hw["stage2_n_spills"] = hw2["n_spills"]
+            hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
+        return out, hw
+    return out
