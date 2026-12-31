@@ -1,4 +1,4 @@
-"""Pure NumPy FP64 mathematical references & invariants for `polymorphic-kernel-lab v1.1`:
+r"""Pure NumPy FP64 mathematical references & invariants for `polymorphic-kernel-lab v1.1`:
 
 - **C1**: Bipolar Householder Reflection DeltaNet ($\beta \in (0, 2)$) on $S_5$ vs unipolar decay & Lyapunov stability.
 - **C2**: Decoupled Block-Diagonal Global-Surrogate Oblique `RLS-Memory` vs naive independent block denominator divergence.

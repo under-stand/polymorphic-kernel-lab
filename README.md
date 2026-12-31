@@ -1,6 +1,6 @@
 # Polymorphic Kernel Lab
 
-First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`23` handwritten kernel families, `68/68` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
+First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`25` handwritten kernel families, `82/82` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
 
 1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
    * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
@@ -38,6 +38,10 @@ First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`23` handwritten k
 12. **`v1.1` Frontier Milestone — Mathematical Conjectures (`C1–C8`), Real `32`-Layer `Qwen3.5-9B` Scale-Up, `S6 EPLB` Calibration & 21st–23rd Zero-Spill Triton Kernels ([`BLACKWELL_FRONTIER_C1_C8_AND_QWEN35_V11.md`](results/blackwell-frontier-v11/BLACKWELL_FRONTIER_C1_C8_AND_QWEN35_V11.md))**:
    * **21st–23rd Handwritten Zero-Spill Triton Kernels (`68/68` Tests, `0` Spills)**: Adds **#21** (`chunk_wy_bipolar_deltanet_fused_kernel`: `126 regs, 0 spills, 33.6×–62.7×`, solving `S_5` $\mathsf{NC}^1$-complete composition at **`100.0%` zero-shot extrapolation** `T=24→160`), **#22** (`oblique_rls_state_scan_kernel` w/ decay: `56 regs, 0 spills, 7.5×, 8×` less preconditioner memory, lifting real `Qwen3.5-9B` `L30` `κ=152,059` retrieval **`18.75% → 56.77%`** zero-retrain), and **#23** (`ttt_titans_nested_fast_weight_fused_kernel`: `40 regs, 0 spills`, `6.56e-7` `torch.autograd.grad` parity, **`43.85×` speedup**, `2,048 → 0.0 MiB` intermediate HBM).
    * **Real Billion-Parameter Frontier Audits (`Qwen3.5-9B` & `Qwen2.5-1.5B`)**: Confirms `0.0000%` reflection gates ($\beta > 1$) across all `24` `Gated-DeltaNet` layers (`374,784` samples), cuts `4.764 GiB` `MXFP` Mean KL by `16.6%` (`0.03514 → 0.02932`) with `C3 Fisher×Δδ²/ΔB`, achieves `AUROC = 0.8403` early warning with signed `Doob` martingale drops, `100.0%` sat / `4.16×` lower KL with `Twisted SMC`, **`99.8%` Zipf barrier-bubble collapse (`5,052 → 1,043 µs`)** with `S6 EPLB`, and real cross-family `AIRM` Riemannian alignment (`3.165×` Null/Matched on `Q2.5 L27 ↔ Q3.5 L31`).
+13. **`v1.2` Live 3-Node Multi-GPU Milestone — Conjectures `C9–C12`, 24th & 25th Zero-Spill Triton Kernels & Heterogeneous `Blackwell + Ada 5880/L20` Distributed Closure ([`BLACKWELL_MULTINODE_FRONTIER_C9_C12_V12.md`](results/blackwell-frontier-v12/BLACKWELL_MULTINODE_FRONTIER_C9_C12_V12.md))**:
+   * **24th & 25th Handwritten Zero-Spill Triton Kernels (`82/82` Tests on `Blackwell sm_120`, `14/14` on `Ada sm_89 Triton 3.2`, `0` Spills)**: Adds **#24** (`cross_layer_2kb_int4_latent_decode_kernel`: `128 regs, 0 spills`, circular-slice INT4 latent decode cutting `28`-layer KV VRAM **`24.89×` (`14.34 GiB → 576 MiB @ 64K`)**, paired with an honest CUDA-Core scalar-unpack vs Tensor-Core WMMA diagnosis) and **#25** (`engram_multi_hash_gated_inject_kernel`: **`40 regs, 0 spills` even at `D=4096`**, bit-exact modular 4-hash lookup + chunked RMSNorm context gate).
+   * **Live 3-Node Cross-Generation Cluster (`Blackwell PRO 5000` + `Ada RTX 5880` + `Ada L20`)**: Measures live `1,181.1 MB/s (0.115 ms RTT)` vs `516.0 MB/s (0.749 ms RTT)` asymmetric links and `0.608 / 0.813 / 0.834 µs/tok` `W4A16` compute speeds; proves **topology-blind homogeneous `EPLB` catastrophically backfires (`7.50 → 19.96 ms, 2.66× slower`)** by pushing hot tokens onto slow-wire `L20`, while **`C12` Topology-Aware Asymmetric `EPLB + FP8 Dispatch + Dual-Batch Overlap`** hits **`5.73 ms` (`3.48×` faster than naive EPLB, `4.17×` faster than Uniform, `134,008 tok/s`)**; cuts `16K` `Blackwell → Ada` `PD Disaggregation` KV wire latency **`11.2×–12.7×` (`578.0 → 51.6 ms`, `763.8 → 60.0 ms`)** with live target-GPU Kernel `#24` decode!
+   * **Real-Model `C9–C11` Findings**: `Qwen2.5` `K_pre` `p_eff = 41.28` (`r=512 INT4` = `288 B/tok, 99.56×`, `cos = 0.9985`, `4-digit & 12-hex passkey 2/2`); `Koopman RFF-1024` beats linear early-exit on `Q2.5 L14→L27` (`Top-5: 3.49% Procrustes → 29.94% Ridge → 36.34% Koopman`, `KL 9.69 → 3.76`), rank-4 concept erasure clears `gpu_kernels` (`10.42% → 0.00%`, `90.8%` other-domain retention), exact `σ_0 = 1.000000` PMI ghost (`1.81×` MP whitening noise drop), and `4.0 GiB` Zero-HBM Pinned-Host `Engram` async prefetch (`26.5%` lower stall vs sync MoE chunk).
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -66,7 +70,9 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 23 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, 0-ULP, Slot-Pool, WY Bipolar, RLS, TTT/Titans)
+    triton_kernels.py      # 25 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, 0-ULP, Slot-Pool, WY Bipolar, RLS, TTT/Titans, 2KB-INT4, Engram)
+    frontier_v12.py        # Pure-NumPy FP64 references for C9-C12 (2KB cross-layer KV, Koopman-PMI, Engram, asymmetric EPLB & PD wire)
+    blackwell_frontier_v12_study.py # Real Qwen3.5-9B & Qwen2.5-1.5B C9-C11 & 4.0 GiB Zero-HBM Engram runner
     frontier_v11.py        # Pure-NumPy FP64 references for C1-C8 frontier theories & S6 greedy EPLB placement
     blackwell_frontier_v11_study.py # Real Qwen3.5-9B & Qwen2.5-1.5B C1-C8 & Kernel #23 Blackwell runner
     persistent_harness.py  # In-process hot-reload engine, 160 MiB L2 scrubber, 4-stage gate & CUDA Graph bench
@@ -87,6 +93,10 @@ polymorphic-kernel-lab/
     blackwell_mxfp_v09_study.py # 18th Fused SwiGLU, 19th 0-ULP Batch-Invariant 192/192 MXFP4 parity & 5.40GiB Pareto study
     blackwell_mxfp_v10_study.py # 20th Slot-Pool Hybrid Continuous-Batching (2,590-2,660 tok/s) & B=1 vs B=16 0-ULP Determinism
   results/
+    blackwell-frontier-v12/
+      blackwell_c9_c11_v12.json        # Exp. 13A: C9-C11 real Qwen3.5-9B/Qwen2.5-1.5B & Kernels #24/#25
+      multinode_c12_s6_pd_v12.json     # Exp. 13B: Live 3-node Blackwell+5880+L20 Wide-EP/EPLB & PD disagg
+      BLACKWELL_MULTINODE_FRONTIER_C9_C12_V12.md # v1.2 empirical frontier & multi-node report
     blackwell-frontier-v11/
       blackwell_frontier_c1_c5_v11.json # Exp. 11: C1-C5 controlled verification & Kernels #21/#22 microbenchmarks
       blackwell_qwen35_c1_c8_v11.json   # Exp. 12: Qwen3.5-9B C1-C3/C6, Kernel #23 C7 & Qwen2.5-1.5B C4/C8

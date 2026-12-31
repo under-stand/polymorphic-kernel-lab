@@ -5335,3 +5335,324 @@ def triton_ttt_titans_nested_fast_weight(
     if return_hw_stats:
         return out.view(bsz, h, t_len, d), w_out.view(bsz, h, d, d), m_out.view(bsz, h, d, d), _extract_kernel_hw_stats(ck)
     return out.view(bsz, h, t_len, d), w_out.view(bsz, h, d, d), m_out.view(bsz, h, d, d)
+
+
+# ============================================================================
+# 15. 24th & 25th Handwritten Zero-Spill Triton Kernels (`v1.2`):
+#     - 24th: Cross-Layer 2KB-Token Shared INT4 Latent Decode (with Circular
+#             Slice & Optional Decoupled RoPE Tail; Online Softmax, Zero-Reshape)
+#     - 25th: Engram Multi-Hash O(1) Conditional Memory Lookup & Context-Aware
+#             Gated Residual Injection (Chunked RMSNorm + Deterministic Prefetch)
+# ============================================================================
+
+
+@triton.jit
+def cross_layer_2kb_int4_latent_decode_kernel(
+    Q_abs_ptr,        # [B, H_q, SLICE_DIM]
+    C_packed_ptr,     # [B, T, D_LAT // 2] uint8
+    C_scale_ptr,      # [B, T, D_LAT // 32] fp16/fp32
+    Q_rope_ptr,       # [B, H_q, ROPE_DIM] (unused if not HAS_ROPE_TAIL)
+    K_rope_ptr,       # [B, H_kv, T, ROPE_DIM] (unused if not HAS_ROPE_TAIL)
+    Out_ptr,          # [B, H_q, SLICE_DIM] fp32
+    T,
+    half_d,
+    num_groups,
+    k_byte_base,
+    v_byte_base,
+    k_group_base,
+    v_group_base,
+    sm_scale,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    SLICE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    HAS_ROPE_TAIL: tl.constexpr,
+):
+    """24th kernel: Shared cross-layer INT4 latent decode via even/odd split (0 spills, Triton 3.2/3.6)."""
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    PACKED_HALF: tl.constexpr = SLICE_DIM // 2
+
+    offs_half = tl.arange(0, PACKED_HALF)
+    q_base = (pid_b * H_Q + pid_h) * SLICE_DIM
+    q_even = tl.load(Q_abs_ptr + q_base + offs_half * 2).to(tl.float32)
+    q_odd = tl.load(Q_abs_ptr + q_base + offs_half * 2 + 1).to(tl.float32)
+
+    k_b_idx = (k_byte_base + offs_half) % half_d
+    v_b_idx = (v_byte_base + offs_half) % half_d
+    k_g_idx = (k_group_base + (offs_half // 16)) % num_groups
+    v_g_idx = (v_group_base + (offs_half // 16)) % num_groups
+
+    if HAS_ROPE_TAIL:
+        offs_r = tl.arange(0, ROPE_DIM)
+        qr = tl.load(Q_rope_ptr + (pid_b * H_Q + pid_h) * ROPE_DIM + offs_r).to(tl.float32)
+        kv_h = pid_h // (H_Q // H_KV)
+        kr_base = (pid_b * H_KV + kv_h) * T * ROPE_DIM
+
+    m_i = -1.0e30
+    l_i = 0.0
+    acc_even = tl.zeros((PACKED_HALF,), dtype=tl.float32)
+    acc_odd = tl.zeros((PACKED_HALF,), dtype=tl.float32)
+
+    cp_batch_base = pid_b * T * half_d
+    cs_batch_base = pid_b * T * num_groups
+
+    for t0 in range(0, T, BLOCK_T):
+        offs_t = t0 + tl.arange(0, BLOCK_T)
+        t_mask = offs_t < T
+
+        b_k = tl.load(
+            C_packed_ptr + cp_batch_base + offs_t[:, None] * half_d + k_b_idx[None, :],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        sc_k = tl.load(
+            C_scale_ptr + cs_batch_base + offs_t[:, None] * num_groups + k_g_idx[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        k_lo = ((b_k & 15) - 8).to(tl.float32)
+        k_hi = (((b_k >> 4) & 15) - 8).to(tl.float32)
+        scores = tl.sum((k_lo * q_even[None, :] + k_hi * q_odd[None, :]) * sc_k, axis=1)
+
+        if HAS_ROPE_TAIL:
+            kr = tl.load(
+                K_rope_ptr + kr_base + offs_t[:, None] * ROPE_DIM + offs_r[None, :],
+                mask=t_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            scores = scores + tl.sum(kr * qr[None, :], axis=1)
+
+        scores = tl.where(t_mask, scores * sm_scale, -1.0e30)
+
+        m_ij = tl.max(scores, axis=0)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(scores - m_new)
+        p = tl.where(t_mask, p, 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+
+        b_v = tl.load(
+            C_packed_ptr + cp_batch_base + offs_t[:, None] * half_d + v_b_idx[None, :],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int32)
+        sc_v = tl.load(
+            C_scale_ptr + cs_batch_base + offs_t[:, None] * num_groups + v_g_idx[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        v_lo = ((b_v & 15) - 8).to(tl.float32) * sc_v
+        v_hi = (((b_v >> 4) & 15) - 8).to(tl.float32) * sc_v
+
+        acc_even = acc_even * alpha + tl.sum(p[:, None] * v_lo, axis=0)
+        acc_odd = acc_odd * alpha + tl.sum(p[:, None] * v_hi, axis=0)
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    out_base = (pid_b * H_Q + pid_h) * SLICE_DIM
+    tl.store(Out_ptr + out_base + offs_half * 2, acc_even * inv_l)
+    tl.store(Out_ptr + out_base + offs_half * 2 + 1, acc_odd * inv_l)
+
+
+def triton_cross_layer_2kb_int4_latent_decode(
+    q_abs_k: torch.Tensor,
+    c_packed: torch.Tensor,
+    c_scale: torch.Tensor,
+    k_slice_offset: int,
+    v_slice_offset: int,
+    q_rope: Optional[torch.Tensor] = None,
+    k_rope: Optional[torch.Tensor] = None,
+    sm_scale: float = 1.0,
+    block_t: int = 32,
+    num_warps: int = 4,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 24th zero-spill Triton kernel: circular-slice cross-layer INT4 latent decode."""
+    bsz, h_q, slice_dim = q_abs_k.shape
+    _, t_len, half_d = c_packed.shape
+    num_groups = c_scale.shape[-1]
+    if slice_dim not in (64, 128, 256):
+        raise ValueError(f"slice_dim={slice_dim} must be one of (64, 128, 256)")
+    if k_slice_offset % 32 != 0 or v_slice_offset % 32 != 0:
+        raise ValueError("k_slice_offset and v_slice_offset must be multiples of 32")
+
+    has_rope = (q_rope is not None) and (k_rope is not None)
+    if has_rope:
+        h_kv = k_rope.shape[1]
+        rope_dim = q_rope.shape[-1]
+        qr_arg = q_rope.contiguous()
+        kr_arg = k_rope.contiguous()
+    else:
+        h_kv = h_q
+        rope_dim = 64
+        qr_arg = q_abs_k
+        kr_arg = q_abs_k
+
+    if out is None:
+        out = torch.empty((bsz, h_q, slice_dim), device=q_abs_k.device, dtype=torch.float32)
+
+    ck = cross_layer_2kb_int4_latent_decode_kernel[(bsz, h_q)](
+        q_abs_k.contiguous(),
+        c_packed.contiguous(),
+        c_scale.contiguous(),
+        qr_arg,
+        kr_arg,
+        out,
+        t_len,
+        half_d,
+        num_groups,
+        k_slice_offset // 2,
+        v_slice_offset // 2,
+        k_slice_offset // 32,
+        v_slice_offset // 32,
+        float(sm_scale),
+        H_Q=h_q,
+        H_KV=h_kv,
+        SLICE_DIM=slice_dim,
+        ROPE_DIM=rope_dim,
+        BLOCK_T=block_t,
+        HAS_ROPE_TAIL=has_rope,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if return_hw_stats:
+        return out, _extract_kernel_hw_stats(ck)
+    return out
+
+
+@triton.jit
+def engram_multi_hash_gated_inject_kernel(
+    H_in_ptr,        # [N, D]
+    Tok_win_ptr,     # [N, 3] int64 (unused if USE_PREMAPPED_IDX)
+    Row_idx_ptr,     # [N, 4] int32 (used if USE_PREMAPPED_IDX)
+    Table_ptr,       # [table_size, D]
+    Wgh_ptr,         # [D]
+    Wge_ptr,         # [D]
+    Wve_ptr,         # [D]
+    H_out_ptr,       # [N, D] fp32
+    Alpha_out_ptr,   # [N] fp32
+    table_size,
+    gate_temp,
+    eps,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    USE_PREMAPPED_IDX: tl.constexpr,
+):
+    """25th kernel: Engram 4-hash O(1) lookup + chunked RMSNorm context-gated injection (0 spills)."""
+    pid_n = tl.program_id(0)
+
+    if USE_PREMAPPED_IDX:
+        base_r = pid_n * 4
+        i0 = tl.load(Row_idx_ptr + base_r + 0).to(tl.int64)
+        i1 = tl.load(Row_idx_ptr + base_r + 1).to(tl.int64)
+        i2 = tl.load(Row_idx_ptr + base_r + 2).to(tl.int64)
+        i3 = tl.load(Row_idx_ptr + base_r + 3).to(tl.int64)
+    else:
+        base_tw = pid_n * 3
+        mask64 = 0x7FFFFFFF
+        mod64 = table_size.to(tl.int64)
+        t0 = tl.load(Tok_win_ptr + base_tw + 0).to(tl.int64) & mask64
+        t1 = tl.load(Tok_win_ptr + base_tw + 1).to(tl.int64) & mask64
+        t2 = tl.load(Tok_win_ptr + base_tw + 2).to(tl.int64) & mask64
+        i0 = (((t1 * 1315423911) ^ (t2 * 2654435761)) & mask64) % mod64
+        i1 = (((t1 * 2246822519) + (t2 * 3266489917) + 17) & mask64) % mod64
+        i2 = (((t0 * 668265263) ^ (t1 * 374761393) ^ (t2 * 1274126177)) & mask64) % mod64
+        i3 = (((t0 * 1103515245) + (t1 * 12345) + (t2 * 2654435769) + 1013904223) & mask64) % mod64
+
+    h_base = pid_n.to(tl.int64) * D
+    r0_base = i0 * D
+    r1_base = i1 * D
+    r2_base = i2 * D
+    r3_base = i3 * D
+
+    h_sq = 0.0
+    e_sq = 0.0
+    he_dot = 0.0
+
+    for d0 in range(0, D, BLOCK_D):
+        offs_d = d0 + tl.arange(0, BLOCK_D)
+        d_mask = offs_d < D
+        hv = tl.load(H_in_ptr + h_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        ev = 0.5 * (
+            tl.load(Table_ptr + r0_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r1_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r2_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r3_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        )
+        wgh = tl.load(Wgh_ptr + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        wge = tl.load(Wge_ptr + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        h_sq += tl.sum(hv * hv, axis=0)
+        e_sq += tl.sum(ev * ev, axis=0)
+        he_dot += tl.sum((hv * wgh) * (ev * wge), axis=0)
+
+    inv_d = 1.0 / float(D)
+    h_rms = tl.sqrt(h_sq * inv_d + eps)
+    e_rms = tl.sqrt(e_sq * inv_d + eps)
+    logit = (he_dot * inv_d / (h_rms * e_rms)) * gate_temp
+    logit = tl.minimum(tl.maximum(logit, -50.0), 50.0)
+    alpha = 1.0 / (1.0 + tl.exp(-logit))
+    tl.store(Alpha_out_ptr + pid_n, alpha)
+
+    for d0 in range(0, D, BLOCK_D):
+        offs_d = d0 + tl.arange(0, BLOCK_D)
+        d_mask = offs_d < D
+        hv = tl.load(H_in_ptr + h_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        ev = 0.5 * (
+            tl.load(Table_ptr + r0_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r1_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r2_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(Table_ptr + r3_base + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        )
+        wve = tl.load(Wve_ptr + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        tl.store(H_out_ptr + h_base + offs_d, hv + alpha * (ev * wve), mask=d_mask)
+
+
+def triton_engram_multi_hash_gated_inject(
+    h_in: torch.Tensor,
+    table: torch.Tensor,
+    w_gate_h: torch.Tensor,
+    w_gate_e: torch.Tensor,
+    w_val_e: torch.Tensor,
+    tok_window: Optional[torch.Tensor] = None,
+    row_idx: Optional[torch.Tensor] = None,
+    gate_temp: float = 1.0,
+    eps: float = 1e-6,
+    block_d: int = 256,
+    num_warps: int = 4,
+    return_hw_stats: bool = False,
+):
+    """Launch 25th zero-spill Triton kernel: Engram O(1) lookup + context-gated residual injection."""
+    n_tok, d = h_in.shape
+    use_premapped = row_idx is not None
+    if not use_premapped and tok_window is None:
+        raise ValueError("Provide either tok_window [N, 3] or premapped row_idx [N, 4]")
+    tw_arg = tok_window.to(torch.int64).contiguous() if tok_window is not None else torch.empty((1, 3), device=h_in.device, dtype=torch.int64)
+    ri_arg = row_idx.to(torch.int32).contiguous() if row_idx is not None else torch.empty((1, 4), device=h_in.device, dtype=torch.int32)
+
+    h_out = torch.empty((n_tok, d), device=h_in.device, dtype=torch.float32)
+    alpha_out = torch.empty((n_tok,), device=h_in.device, dtype=torch.float32)
+    ck = engram_multi_hash_gated_inject_kernel[(n_tok,)](
+        h_in.contiguous(),
+        tw_arg,
+        ri_arg,
+        table.contiguous(),
+        w_gate_h.contiguous(),
+        w_gate_e.contiguous(),
+        w_val_e.contiguous(),
+        h_out,
+        alpha_out,
+        table.shape[0],
+        float(gate_temp),
+        float(eps),
+        D=d,
+        BLOCK_D=block_d,
+        USE_PREMAPPED_IDX=use_premapped,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if return_hw_stats:
+        return h_out, alpha_out, _extract_kernel_hw_stats(ck)
+    return h_out, alpha_out

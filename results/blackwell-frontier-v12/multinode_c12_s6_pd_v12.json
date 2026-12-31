@@ -1,0 +1,296 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-31T08:51:22Z",
+    "cluster_nodes": [
+      {
+        "rank": 0,
+        "host": "gpu-rtx-pro-02",
+        "gpu": "NVIDIA RTX PRO 5000 Blackwell",
+        "cc": "12.0"
+      },
+      {
+        "rank": 1,
+        "host": "translate-models-5880.bj.sm",
+        "ip": "10.0.83.170",
+        "gpu": "NVIDIA RTX 5880 Ada Generation",
+        "cc": "8.9"
+      },
+      {
+        "rank": 2,
+        "host": "gpu-l20-03.bj.sm",
+        "ip": "10.0.170.42",
+        "gpu": "NVIDIA L20",
+        "cc": "8.9"
+      }
+    ],
+    "gemm_us_per_tok": [
+      0.6083,
+      0.8128,
+      0.834
+    ]
+  },
+  "part1_live_links": {
+    "link_01": {
+      "label": "Blackwell_PRO5000 -> Ada_RTX5880",
+      "rtt_median_ms": 0.115,
+      "bw_median_mb_s": 1181.1
+    },
+    "link_02": {
+      "label": "Blackwell_PRO5000 -> Ada_L20",
+      "rtt_median_ms": 0.749,
+      "bw_median_mb_s": 516.0
+    }
+  },
+  "part2_live_wide_ep_eplb": {
+    "config": {
+      "E": 96,
+      "R_redundant": 6,
+      "global_tokens": 768,
+      "top_k": 8,
+      "H": 2048,
+      "d_ffn": 768
+    },
+    "blind_plan_rank_tokens": [
+      2047.903,
+      2047.999,
+      2048.098
+    ],
+    "c12_topo_plan_rank_tokens": [
+      2477.903,
+      2351.281,
+      1314.815
+    ],
+    "regimes": [
+      {
+        "regime": "A_Uniform_BF16_NoEPLB",
+        "rank_tokens": [
+          2048,
+          2048,
+          2048
+        ],
+        "wire_mb_per_step_r1_r2": [
+          11.19,
+          11.19
+        ],
+        "step_p50_ms": 23.92,
+        "step_p99_ms": 32.8,
+        "cluster_tok_s": 32108.2,
+        "rank_gemm_median_us": [
+          1011.9,
+          1182.7,
+          1353.6
+        ],
+        "gemm_max_min_ratio": 1.338
+      },
+      {
+        "regime": "B_Zipf_BF16_NoEPLB",
+        "rank_tokens": [
+          5205,
+          609,
+          330
+        ],
+        "wire_mb_per_step_r1_r2": [
+          3.33,
+          1.8
+        ],
+        "step_p50_ms": 7.5,
+        "step_p99_ms": 8.84,
+        "cluster_tok_s": 102351.1,
+        "rank_gemm_median_us": [
+          2344.7,
+          570.6,
+          417.8
+        ],
+        "gemm_max_min_ratio": 5.612
+      },
+      {
+        "regime": "C_Zipf_TopoBlind_EPLB_BF16",
+        "rank_tokens": [
+          2048,
+          2048,
+          2048
+        ],
+        "wire_mb_per_step_r1_r2": [
+          11.19,
+          11.19
+        ],
+        "step_p50_ms": 19.96,
+        "step_p99_ms": 22.86,
+        "cluster_tok_s": 38481.4,
+        "rank_gemm_median_us": [
+          1007.3,
+          1184.8,
+          1352.2
+        ],
+        "gemm_max_min_ratio": 1.342
+      },
+      {
+        "regime": "D_Zipf_C12_TopoAware_EPLB_FP8_DBO",
+        "rank_tokens": [
+          2478,
+          2351,
+          1315
+        ],
+        "wire_mb_per_step_r1_r2": [
+          6.42,
+          3.59
+        ],
+        "step_p50_ms": 5.73,
+        "step_p99_ms": 8.89,
+        "cluster_tok_s": 134008.3,
+        "rank_gemm_median_us": [
+          1200.1,
+          1647.7,
+          1260.6
+        ],
+        "gemm_max_min_ratio": 1.373
+      }
+    ]
+  },
+  "part3_live_pd_disagg": [
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "BF16_28KiB",
+      "logical_kv_mib": 112.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 113.69,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 116.22
+    },
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "FP8_14KiB",
+      "logical_kv_mib": 56.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 68.72,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 71.25
+    },
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "C9_2p25KiB_INT4",
+      "logical_kv_mib": 9.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 11.09,
+      "target_k24_1l_us": 434.09,
+      "target_k24_28l_est_ms": 12.15,
+      "total_ttft_ms": 13.63
+    },
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "BF16_28KiB",
+      "logical_kv_mib": 112.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 192.06,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 194.6
+    },
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "FP8_14KiB",
+      "logical_kv_mib": 56.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 107.41,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 109.95
+    },
+    {
+      "seq_len": 4096,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "C9_2p25KiB_INT4",
+      "logical_kv_mib": 9.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 2.54,
+      "kv_wire_ms": 13.06,
+      "target_k24_1l_us": 433.77,
+      "target_k24_28l_est_ms": 12.15,
+      "total_ttft_ms": 15.6
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "BF16_28KiB",
+      "logical_kv_mib": 448.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 578.02,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 587.21
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "FP8_14KiB",
+      "logical_kv_mib": 224.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 297.99,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 307.18
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_RTX5880",
+      "kv_mode": "C9_2p25KiB_INT4",
+      "logical_kv_mib": 36.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 51.55,
+      "target_k24_1l_us": 1667.18,
+      "target_k24_28l_est_ms": 46.68,
+      "total_ttft_ms": 60.74
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "BF16_28KiB",
+      "logical_kv_mib": 448.0,
+      "measured_full_wire": false,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 763.84,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 773.03
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "FP8_14KiB",
+      "logical_kv_mib": 224.0,
+      "measured_full_wire": false,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 361.94,
+      "target_k24_1l_us": 0.0,
+      "target_k24_28l_est_ms": 0.0,
+      "total_ttft_ms": 371.13
+    },
+    {
+      "seq_len": 16384,
+      "target_gpu": "Ada_L20",
+      "kv_mode": "C9_2p25KiB_INT4",
+      "logical_kv_mib": 36.0,
+      "measured_full_wire": true,
+      "blackwell_prefill_ms": 9.19,
+      "kv_wire_ms": 59.95,
+      "target_k24_1l_us": 1643.72,
+      "target_k24_28l_est_ms": 46.02,
+      "total_ttft_ms": 69.14
+    }
+  ]
+}
