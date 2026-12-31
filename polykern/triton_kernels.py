@@ -5035,3 +5035,303 @@ def triton_batched_slot_gqa_decode(
 
 
 
+
+
+# ==============================================================================
+# v1.1 Frontier Kernels #21, #22, #23 (Blackwell sm_120 Zero-Spill Suite)
+#   #21: chunk_wy_bipolar_deltanet_fused_kernel (Bipolar Householder DeltaNet)
+#   #22: oblique_rls_state_scan_kernel / decayed (Block-16 Global-Surrogate RLS)
+#   #23: ttt_titans_nested_fast_weight_fused_kernel (Register-resident TTT/Titans)
+# ==============================================================================
+
+
+@triton.jit
+def chunk_wy_bipolar_deltanet_fused_kernel(
+    K_ptr,
+    W_ptr,
+    U_ptr,
+    Q_ptr,
+    O_ptr,
+    S_out_ptr,
+    NC,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    C: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """21st kernel: Bischof-Van Loan chunkwise WY Bipolar Householder DeltaNet (`beta in (0, 2)`)."""
+    pid_bh = tl.program_id(0)
+    pid_v = tl.program_id(1)
+
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    offs_k = tl.arange(0, DK)
+    offs_c = tl.arange(0, C)
+    causal_mask = offs_c[:, None] >= offs_c[None, :]
+
+    s_tile = tl.zeros((BV, DK), dtype=tl.float32)
+    base_k = pid_bh * (NC * C * DK)
+    base_v = pid_bh * (NC * C * DV)
+
+    for c_idx in range(0, NC):
+        k_off = base_k + c_idx * (C * DK)
+        v_off = base_v + c_idx * (C * DV)
+
+        w_blk = tl.load(W_ptr + k_off + offs_c[:, None] * DK + offs_k[None, :]).to(tl.float32)
+        u_blk = tl.load(U_ptr + v_off + offs_c[:, None] * DV + offs_v[None, :]).to(tl.float32)
+        ws = tl.dot(w_blk, tl.trans(s_tile), input_precision="ieee")
+        u_eff = u_blk - ws
+
+        q_blk = tl.load(Q_ptr + k_off + offs_c[:, None] * DK + offs_k[None, :]).to(tl.float32)
+        k_blk = tl.load(K_ptr + k_off + offs_c[:, None] * DK + offs_k[None, :]).to(tl.float32)
+
+        o_inter = tl.dot(q_blk, tl.trans(s_tile), input_precision="ieee")
+        qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee")
+        qk = tl.where(causal_mask, qk, 0.0)
+        o_intra = tl.dot(qk, u_eff, input_precision="ieee")
+        tl.store(O_ptr + v_off + offs_c[:, None] * DV + offs_v[None, :], o_inter + o_intra)
+
+        s_tile = s_tile + tl.dot(tl.trans(u_eff), k_blk, input_precision="ieee")
+
+    tl.store(S_out_ptr + pid_bh * (DV * DK) + offs_v[:, None] * DK + offs_k[None, :], s_tile)
+
+
+def triton_chunk_wy_bipolar_deltanet(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    chunk_size: int = 16,
+    bv: int = 16,
+    return_hw_stats: bool = False,
+):
+    """Launch 21st zero-spill Triton kernel for Bipolar Householder DeltaNet (`q,k: [BH,T,DK]`)."""
+    bh, t_len, dk = k.shape
+    dv = v.shape[-1]
+    assert t_len % chunk_size == 0
+    nc = t_len // chunk_size
+    qc = q.float().reshape(bh, nc, chunk_size, dk).contiguous()
+    kc = k.float().reshape(bh, nc, chunk_size, dk).contiguous()
+    vc = v.float().reshape(bh, nc, chunk_size, dv).contiguous()
+    bc = beta.float().reshape(bh, nc, chunk_size).contiguous()
+
+    bk = kc * bc.unsqueeze(-1)
+    bv_t = vc * bc.unsqueeze(-1)
+    kk = torch.matmul(bk, kc.transpose(-1, -2))
+    eye = torch.eye(chunk_size, device=k.device, dtype=torch.float32).view(1, 1, chunk_size, chunk_size)
+    a_mat = eye + torch.tril(kk, diagonal=-1)
+    w_fac = torch.linalg.solve_triangular(a_mat, bk, upper=False).contiguous()
+    u_fac = torch.linalg.solve_triangular(a_mat, bv_t, upper=False).contiguous()
+
+    out = torch.empty((bh, nc, chunk_size, dv), device=q.device, dtype=torch.float32)
+    s_out = torch.empty((bh, dv, dk), device=q.device, dtype=torch.float32)
+    ck = chunk_wy_bipolar_deltanet_fused_kernel[(bh, dv // bv)](
+        kc, w_fac, u_fac, qc, out, s_out, nc,
+        DK=dk, DV=dv, C=chunk_size, BV=bv, num_warps=4, num_stages=1,
+    )
+    if return_hw_stats:
+        return out.reshape(bh, t_len, dv), s_out, _extract_kernel_hw_stats(ck)
+    return out.reshape(bh, t_len, dv), s_out
+
+
+@triton.jit
+def oblique_rls_state_scan_kernel(
+    K_ptr,
+    V_ptr,
+    G_ptr,
+    S_out_ptr,
+    T,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """22nd kernel: Register-resident Oblique RLS state scan `S_t = S_{t-1} + (v_t - S_{t-1} k_t) g_t^T`."""
+    pid_bh = tl.program_id(0)
+    pid_v = tl.program_id(1)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    offs_k = tl.arange(0, DK)
+    s_tile = tl.zeros((BV, DK), dtype=tl.float32)
+    base_k = pid_bh * (T * DK)
+    base_v = pid_bh * (T * DV)
+    for t in range(0, T):
+        kt = tl.load(K_ptr + base_k + t * DK + offs_k).to(tl.float32)
+        gt = tl.load(G_ptr + base_k + t * DK + offs_k).to(tl.float32)
+        vt = tl.load(V_ptr + base_v + t * DV + offs_v).to(tl.float32)
+        pred = tl.sum(s_tile * kt[None, :], axis=1)
+        err = vt - pred
+        s_tile = s_tile + err[:, None] * gt[None, :]
+    tl.store(S_out_ptr + pid_bh * (DV * DK) + offs_v[:, None] * DK + offs_k[None, :], s_tile)
+
+
+@triton.jit
+def oblique_rls_decayed_state_scan_kernel(
+    K_ptr,
+    V_ptr,
+    Gain_ptr,
+    Decay_ptr,
+    S_out_ptr,
+    T,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """22nd kernel (decayed variant): `S_t = g_t S_{t-1} + (v_t - g_t S_{t-1} k_t) gain_t^T`."""
+    pid_bh = tl.program_id(0)
+    pid_v = tl.program_id(1)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    offs_k = tl.arange(0, DK)
+    s_tile = tl.zeros((BV, DK), dtype=tl.float32)
+    base_k = pid_bh * (T * DK)
+    base_v = pid_bh * (T * DV)
+    base_d = pid_bh * T
+    for t in range(0, T):
+        dec = tl.load(Decay_ptr + base_d + t).to(tl.float32)
+        kt = tl.load(K_ptr + base_k + t * DK + offs_k).to(tl.float32)
+        gt = tl.load(Gain_ptr + base_k + t * DK + offs_k).to(tl.float32)
+        vt = tl.load(V_ptr + base_v + t * DV + offs_v).to(tl.float32)
+        s_dec = s_tile * dec
+        pred = tl.sum(s_dec * kt[None, :], axis=1)
+        err = vt - pred
+        s_tile = s_dec + err[:, None] * gt[None, :]
+    tl.store(S_out_ptr + pid_bh * (DV * DK) + offs_v[:, None] * DK + offs_k[None, :], s_tile)
+
+
+def compute_block_global_surrogate_rls_gains_torch(
+    k: torch.Tensor,
+    block_size: int = 16,
+    lam: float = 0.05,
+    forget: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute decoupled Block-Diagonal RLS gains with global surrogate denominator on GPU."""
+    bh, t_len, dk = k.shape
+    assert dk % block_size == 0
+    nb = dk // block_size
+    kf = k.float().view(bh, t_len, nb, block_size)
+    p_blk = torch.eye(block_size, device=k.device, dtype=torch.float32).view(1, 1, block_size, block_size).expand(bh, nb, block_size, block_size).clone() / lam
+    gains = torch.empty_like(kf)
+    for t in range(t_len):
+        kt = kf[:, t, :, :]
+        pk = torch.einsum("bnij,bnj->bni", p_blk, kt)
+        quad = (kt * pk).sum(dim=-1).sum(dim=-1, keepdim=True)
+        if forget is None:
+            denom = (1.0 + quad).unsqueeze(-1)
+            gt = pk / denom
+            p_blk = p_blk - torch.einsum("bni,bnj->bnij", gt, pk)
+        else:
+            ft = forget[:, t].float().clamp(min=0.5, max=1.0).view(bh, 1, 1)
+            denom = ft + quad.unsqueeze(-1)
+            gt = pk / denom
+            p_blk = (p_blk - torch.einsum("bni,bnj->bnij", gt, pk)) / ft.unsqueeze(-1)
+        gains[:, t, :, :] = gt
+    return gains.view(bh, t_len, dk).contiguous()
+
+
+def triton_oblique_rls_state_scan(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_gain: torch.Tensor,
+    decay: Optional[torch.Tensor] = None,
+    bv: int = 16,
+    return_hw_stats: bool = False,
+):
+    """Launch 22nd zero-spill Triton kernel for decoupled Oblique RLS-Memory scan."""
+    bh, t_len, dk = k.shape
+    dv = v.shape[-1]
+    s_out = torch.empty((bh, dv, dk), device=k.device, dtype=torch.float32)
+    grid = (bh, dv // bv)
+    if decay is None:
+        ck = oblique_rls_state_scan_kernel[grid](
+            k.float().contiguous(), v.float().contiguous(), g_gain.float().contiguous(), s_out, t_len,
+            DK=dk, DV=dv, BV=bv, num_warps=4, num_stages=1,
+        )
+    else:
+        ck = oblique_rls_decayed_state_scan_kernel[grid](
+            k.float().contiguous(), v.float().contiguous(), g_gain.float().contiguous(),
+            decay.float().contiguous(), s_out, t_len,
+            DK=dk, DV=dv, BV=bv, num_warps=4, num_stages=1,
+        )
+    if return_hw_stats:
+        return s_out, _extract_kernel_hw_stats(ck)
+    return s_out
+
+
+@triton.jit
+def ttt_titans_nested_fast_weight_fused_kernel(
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    Eta_ptr,
+    Mu_ptr,
+    Alpha_ptr,
+    O_ptr,
+    W_out_ptr,
+    M_out_ptr,
+    T,
+    D: tl.constexpr,
+    BV: tl.constexpr,
+    STORE_FINAL: tl.constexpr,
+):
+    """23rd kernel: Register-resident fused TTT/Titans fast-weight online L2 gradient + momentum update."""
+    pid_v = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    offs_d = tl.arange(0, D)
+
+    w_tile = tl.zeros((D, BV), dtype=tl.float32)
+    m_tile = tl.zeros((D, BV), dtype=tl.float32)
+    base_vec = pid_bh * (T * D)
+    base_sca = pid_bh * T
+
+    for t in range(0, T):
+        t_vec = base_vec + t * D
+        t_sca = base_sca + t
+        kt = tl.load(K_ptr + t_vec + offs_d).to(tl.float32)
+        vt = tl.load(V_ptr + t_vec + offs_v).to(tl.float32)
+        eta = tl.load(Eta_ptr + t_sca).to(tl.float32)
+        mu = tl.load(Mu_ptr + t_sca).to(tl.float32)
+        alpha = tl.load(Alpha_ptr + t_sca).to(tl.float32)
+
+        pred = tl.sum(w_tile * kt[:, None], axis=0)
+        err = pred - vt
+        m_tile = mu * m_tile - eta * (kt[:, None] * err[None, :])
+        w_tile = alpha * w_tile + m_tile
+        qt = tl.load(Q_ptr + t_vec + offs_d).to(tl.float32)
+        ot = tl.sum(w_tile * qt[:, None], axis=0)
+        tl.store(O_ptr + t_vec + offs_v, ot)
+
+    if STORE_FINAL:
+        base_mat = pid_bh * (D * D)
+        tl.store(W_out_ptr + base_mat + offs_d[:, None] * D + offs_v[None, :], w_tile)
+        tl.store(M_out_ptr + base_mat + offs_d[:, None] * D + offs_v[None, :], m_tile)
+
+
+def triton_ttt_titans_nested_fast_weight(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    eta: torch.Tensor,
+    mu: torch.Tensor,
+    alpha: torch.Tensor,
+    bv: int = 8,
+    store_final: bool = True,
+    return_hw_stats: bool = False,
+):
+    """Launch 23rd zero-spill Triton kernel for fused TTT/Titans nested fast-weight online adaptation."""
+    bsz, h, t_len, d = q.shape
+    bh = bsz * h
+    assert d % bv == 0
+    qf = q.float().reshape(bh, t_len, d).contiguous()
+    kf = k.float().reshape(bh, t_len, d).contiguous()
+    vf = v.float().reshape(bh, t_len, d).contiguous()
+    etaf = eta.float().reshape(bh, t_len).contiguous()
+    muf = mu.float().reshape(bh, t_len).contiguous()
+    alphaf = alpha.float().reshape(bh, t_len).contiguous()
+    out = torch.empty((bh, t_len, d), device=q.device, dtype=torch.float32)
+    w_out = torch.empty((bh, d, d), device=q.device, dtype=torch.float32)
+    m_out = torch.empty((bh, d, d), device=q.device, dtype=torch.float32)
+    ck = ttt_titans_nested_fast_weight_fused_kernel[(d // bv, bh)](
+        qf, kf, vf, etaf, muf, alphaf, out, w_out, m_out, t_len,
+        D=d, BV=bv, STORE_FINAL=store_final, num_warps=4, num_stages=1,
+    )
+    if return_hw_stats:
+        return out.view(bsz, h, t_len, d), w_out.view(bsz, h, d, d), m_out.view(bsz, h, d, d), _extract_kernel_hw_stats(ck)
+    return out.view(bsz, h, t_len, d), w_out.view(bsz, h, d, d), m_out.view(bsz, h, d, d)

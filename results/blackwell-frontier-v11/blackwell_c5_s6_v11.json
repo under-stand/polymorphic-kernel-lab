@@ -1,0 +1,356 @@
+{
+  "meta": {
+    "gpu_name": "NVIDIA RTX PRO 5000 Blackwell",
+    "compute_capability": "12.0",
+    "pytorch_version": "2.11.0+cu128",
+    "triton_version": "3.6.0",
+    "timestamp_utc": "2026-12-31T08:14:06Z",
+    "total_elapsed_sec": 46.31,
+    "peak_vram_mib": 17814.1
+  },
+  "PartA_C5_real_cross_family": {
+    "elapsed_sec": 36.25,
+    "num_sentences": 48,
+    "num_domains": 6,
+    "geometry_pairs": [
+      {
+        "qwen25_layer": 0,
+        "qwen35_layer": 0,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.9273,
+        "cka_null": 0.4181,
+        "airm_matched": 0.1787,
+        "airm_null": 0.4239,
+        "airm_null_over_matched": 2.372
+      },
+      {
+        "qwen25_layer": 0,
+        "qwen35_layer": 14,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.7762,
+        "cka_null": 0.3909,
+        "airm_matched": 0.31,
+        "airm_null": 0.4703,
+        "airm_null_over_matched": 1.517
+      },
+      {
+        "qwen25_layer": 0,
+        "qwen35_layer": 15,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.7789,
+        "cka_null": 0.389,
+        "airm_matched": 0.3126,
+        "airm_null": 0.475,
+        "airm_null_over_matched": 1.52
+      },
+      {
+        "qwen25_layer": 0,
+        "qwen35_layer": 30,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.9253,
+        "cka_null": 0.2572,
+        "airm_matched": 0.4105,
+        "airm_null": 0.6951,
+        "airm_null_over_matched": 1.693
+      },
+      {
+        "qwen25_layer": 0,
+        "qwen35_layer": 31,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.8961,
+        "cka_null": 0.1368,
+        "airm_matched": 0.4445,
+        "airm_null": 1.0618,
+        "airm_null_over_matched": 2.389
+      },
+      {
+        "qwen25_layer": 14,
+        "qwen35_layer": 0,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.7582,
+        "cka_null": 0.2776,
+        "airm_matched": 0.3574,
+        "airm_null": 0.5076,
+        "airm_null_over_matched": 1.42
+      },
+      {
+        "qwen25_layer": 14,
+        "qwen35_layer": 14,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.7284,
+        "cka_null": 0.2538,
+        "airm_matched": 0.3192,
+        "airm_null": 0.5487,
+        "airm_null_over_matched": 1.719
+      },
+      {
+        "qwen25_layer": 14,
+        "qwen35_layer": 15,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.7277,
+        "cka_null": 0.2521,
+        "airm_matched": 0.3278,
+        "airm_null": 0.553,
+        "airm_null_over_matched": 1.687
+      },
+      {
+        "qwen25_layer": 14,
+        "qwen35_layer": 30,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.8606,
+        "cka_null": 0.163,
+        "airm_matched": 0.3909,
+        "airm_null": 0.7327,
+        "airm_null_over_matched": 1.874
+      },
+      {
+        "qwen25_layer": 14,
+        "qwen35_layer": 31,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.8293,
+        "cka_null": 0.0822,
+        "airm_matched": 0.4343,
+        "airm_null": 1.067,
+        "airm_null_over_matched": 2.457
+      },
+      {
+        "qwen25_layer": 27,
+        "qwen35_layer": 0,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.6748,
+        "cka_null": 0.1419,
+        "airm_matched": 0.516,
+        "airm_null": 0.6854,
+        "airm_null_over_matched": 1.328
+      },
+      {
+        "qwen25_layer": 27,
+        "qwen35_layer": 14,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.5115,
+        "cka_null": 0.1403,
+        "airm_matched": 0.4418,
+        "airm_null": 0.712,
+        "airm_null_over_matched": 1.612
+      },
+      {
+        "qwen25_layer": 27,
+        "qwen35_layer": 15,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.5156,
+        "cka_null": 0.1387,
+        "airm_matched": 0.4452,
+        "airm_null": 0.716,
+        "airm_null_over_matched": 1.608
+      },
+      {
+        "qwen25_layer": 27,
+        "qwen35_layer": 30,
+        "qwen35_type": "DeltaNet",
+        "cka_matched": 0.8722,
+        "cka_null": 0.0888,
+        "airm_matched": 0.382,
+        "airm_null": 0.8548,
+        "airm_null_over_matched": 2.238
+      },
+      {
+        "qwen25_layer": 27,
+        "qwen35_layer": 31,
+        "qwen35_type": "FullAttn",
+        "cka_matched": 0.9783,
+        "cka_null": 0.0363,
+        "airm_matched": 0.3626,
+        "airm_null": 1.1476,
+        "airm_null_over_matched": 3.165
+      }
+    ],
+    "zero_retrain_stitching": {
+      "Q25_L27_to_Q35_L30_DeltaNet": {
+        "unaligned_zero_pad": {
+          "mean_cosine": 0.0076,
+          "norm_mse_xD": 1.9848,
+          "top1_12way_pct": 16.67,
+          "top3_12way_pct": 33.33,
+          "domain_acc_pct": 16.67
+        },
+        "orthogonal_procrustes_r24": {
+          "mean_cosine": 0.8856,
+          "norm_mse_xD": 0.2288,
+          "top1_12way_pct": 25.0,
+          "top3_12way_pct": 75.0,
+          "domain_acc_pct": 33.33
+        },
+        "ridge_linear_map": {
+          "mean_cosine": 0.8909,
+          "norm_mse_xD": 0.2181,
+          "top1_12way_pct": 25.0,
+          "top3_12way_pct": 58.33,
+          "domain_acc_pct": 33.33
+        },
+        "procrustes_plus_geodesic_rbf": {
+          "mean_cosine": 0.8956,
+          "norm_mse_xD": 0.2088,
+          "top1_12way_pct": 41.67,
+          "top3_12way_pct": 83.33,
+          "domain_acc_pct": 50.0
+        }
+      },
+      "Q25_L27_to_Q35_L31_FullAttn": {
+        "unaligned_zero_pad": {
+          "mean_cosine": 0.0003,
+          "norm_mse_xD": 1.9995,
+          "top1_12way_pct": 16.67,
+          "top3_12way_pct": 25.0,
+          "domain_acc_pct": 16.67
+        },
+        "orthogonal_procrustes_r24": {
+          "mean_cosine": 0.9093,
+          "norm_mse_xD": 0.1814,
+          "top1_12way_pct": 50.0,
+          "top3_12way_pct": 91.67,
+          "domain_acc_pct": 66.67
+        },
+        "ridge_linear_map": {
+          "mean_cosine": 0.9059,
+          "norm_mse_xD": 0.1882,
+          "top1_12way_pct": 25.0,
+          "top3_12way_pct": 66.67,
+          "domain_acc_pct": 33.33
+        },
+        "procrustes_plus_geodesic_rbf": {
+          "mean_cosine": 0.9143,
+          "norm_mse_xD": 0.1714,
+          "top1_12way_pct": 50.0,
+          "top3_12way_pct": 91.67,
+          "domain_acc_pct": 58.33
+        }
+      }
+    }
+  },
+  "PartB_S6_EPLB_blackwell": {
+    "elapsed_sec": 9.92,
+    "config": {
+      "E_global": 256,
+      "EP_ranks": 8,
+      "R_redundant": 16,
+      "top_k": 8,
+      "H": 2048,
+      "d_ffn": 768,
+      "global_tokens": 2048,
+      "total_dispatches": 16384
+    },
+    "uniform_baseline": {
+      "rank_token_pairs": [
+        2027,
+        2098,
+        2065,
+        2048,
+        2055,
+        2056,
+        1988,
+        2047
+      ],
+      "rank_gemm_us": [
+        921.9,
+        965.0,
+        940.4,
+        923.1,
+        938.3,
+        939.2,
+        912.9,
+        940.1
+      ],
+      "hottest_rank_us": 965.0,
+      "coldest_rank_us": 912.9,
+      "mean_rank_us": 935.1,
+      "straggler_ratio_max_over_min": 1.057,
+      "straggler_ratio_max_over_mean": 1.032,
+      "barrier_bubble_us": 29.9,
+      "max_expert_tokens": 89,
+      "mean_expert_tokens": 64.0,
+      "skew_gamma": 1.39
+    },
+    "zipf_s115_no_eplb": {
+      "rank_token_pairs": [
+        12432,
+        1482,
+        781,
+        505,
+        397,
+        308,
+        274,
+        205
+      ],
+      "rank_gemm_us": [
+        5052.4,
+        708.8,
+        433.7,
+        320.4,
+        253.4,
+        224.4,
+        232.7,
+        210.1
+      ],
+      "hottest_rank_us": 5052.4,
+      "coldest_rank_us": 210.1,
+      "mean_rank_us": 929.5,
+      "straggler_ratio_max_over_min": 24.048,
+      "straggler_ratio_max_over_mean": 5.436,
+      "barrier_bubble_us": 4123.0,
+      "max_expert_tokens": 3796,
+      "mean_expert_tokens": 64.0,
+      "skew_gamma": 59.31
+    },
+    "zipf_s115_with_eplb": {
+      "rank_token_pairs": [
+        2049,
+        2048,
+        2048,
+        2048,
+        2047,
+        2048,
+        2048,
+        2048
+      ],
+      "rank_gemm_us": [
+        1043.4,
+        1037.4,
+        1037.1,
+        1039.5,
+        1022.4,
+        1023.0,
+        1037.2,
+        1041.5
+      ],
+      "hottest_rank_us": 1043.4,
+      "coldest_rank_us": 1022.4,
+      "mean_rank_us": 1035.2,
+      "straggler_ratio_max_over_min": 1.021,
+      "straggler_ratio_max_over_mean": 1.008,
+      "barrier_bubble_us": 8.2,
+      "barrier_bubble_reduction_pct": 99.8,
+      "step_speedup_vs_no_eplb_x": 4.842,
+      "max_replicas_hot_expert": 9,
+      "replicated_expert_count": 6,
+      "eplb_solver_cpu_us": 471.1
+    },
+    "deepep_overlap_boundary": {
+      "measured_blackwell_w4a16_eff_tflops": 18.52,
+      "nvlink5_450gbs_vs_1000tflops": {
+        "v_comm_over_v_comp_b_per_flop": 0.00045,
+        "required_b_per_flop": 0.000214,
+        "overlap_ratio": 1.0
+      },
+      "naive_rocev2_50gbs_vs_1000tflops": {
+        "v_comm_over_v_comp_b_per_flop": 5e-05,
+        "required_b_per_flop": 0.000214,
+        "overlap_ratio": 0.234
+      },
+      "hierarchical_deepep_rocev2_50gbs_vs_1000tflops": {
+        "v_comm_over_v_comp_b_per_flop": 5e-05,
+        "required_b_per_flop": 5.3e-05,
+        "overlap_ratio": 0.935
+      }
+    }
+  }
+}

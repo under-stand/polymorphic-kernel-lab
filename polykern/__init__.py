@@ -108,6 +108,24 @@ from polykern.spec_and_spectrum import (
     unbiased_pass_at_k,
 )
 
+from polykern.frontier_v11 import (
+    EPLBPlacementPlan,
+    HouseholderIrrepSpectrumReport,
+    TwistedSMCResult,
+    analyze_s5_householder_irrep_spectrum_np,
+    apply_discrete_fors_logit_correction_np,
+    compute_pullback_airm_distance_np,
+    compute_scale_coupled_fisher_delta2_scores_np,
+    compute_signed_doob_martingale_drop_np,
+    plan_eplb_greedy_redundant_experts_np,
+    reference_bipolar_householder_deltanet_np,
+    reference_block_global_surrogate_rls_np,
+    reference_naive_independent_block_rls_np,
+    reference_ttt_titans_nested_fast_weight_np,
+    run_twisted_smc_feynman_kac_np,
+    solve_budgeted_mxfp_upgrade_np,
+)
+
 __all__ = [
     "AnalyticalBandwidthReport",
     "CrestFactorReport",
@@ -193,4 +211,19 @@ __all__ = [
     "reference_mxfp_block_scaled_matmul_np",
     "solve_pareto_mxfp4_mxfp8_allocation",
     "ue8m0_to_float32_np",
+    "EPLBPlacementPlan",
+    "HouseholderIrrepSpectrumReport",
+    "TwistedSMCResult",
+    "analyze_s5_householder_irrep_spectrum_np",
+    "apply_discrete_fors_logit_correction_np",
+    "compute_pullback_airm_distance_np",
+    "compute_scale_coupled_fisher_delta2_scores_np",
+    "compute_signed_doob_martingale_drop_np",
+    "plan_eplb_greedy_redundant_experts_np",
+    "reference_bipolar_householder_deltanet_np",
+    "reference_block_global_surrogate_rls_np",
+    "reference_naive_independent_block_rls_np",
+    "reference_ttt_titans_nested_fast_weight_np",
+    "run_twisted_smc_feynman_kac_np",
+    "solve_budgeted_mxfp_upgrade_np",
 ]
