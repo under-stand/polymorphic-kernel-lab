@@ -1,6 +1,6 @@
 # Polymorphic Kernel Lab
 
-First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`27` handwritten kernel families, `110/110` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
+First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`28` handwritten kernel families, `122/122` tests, `0` spills) and a **Tiered Persistent Hot-Reload Harness (`Sinter-Lite`)** verified across **two NVIDIA GPU microarchitectures (`Ada Lovelace sm_89`: L20 `92` SMs & RTX 5880 `110` SMs; `Blackwell sm_120`: RTX PRO 5000 `110` SMs GDDR7, all sharing a `96.0 MiB` L2 Cache)**:
 
 1. **Breaking the Softmax & KV Bandwidth Wall (`Ark` Selective Softmax vs. The Fine-Grained Sparse Attention Trap)**:
    * Why does `87.5%` fine-grained scattered token sparsity (`p = 12.5%` kept tokens) fail to deliver an `8x` speedup on real GPUs?
@@ -50,6 +50,10 @@ First-principles **OpenAI Triton (`3.2–3.9`) GPU kernels** (`27` handwritten k
    * **27th Handwritten Zero-Spill Triton Kernel Family (`110/110` Tests on `Blackwell sm_120`, `14/14` on `Ada RTX 5880 sm_89`, `0` Spills)**: Adds `absorbed_mla_int4_fp8_tensorcore_stage1_kernel` + `absorbed_mla_splitk_reduce_kernel` (`Stage 1: 127 regs, 0 spills, 10,240 B SMEM` on `sm_120`; `218 regs, 0 spills, 22,528 B SMEM` on `sm_89`). Compresses `Absorbed-MLA` to **`354 B/tok`** (**`5.79×`** vs `GQA-4 BF16`, **`3.25×`** vs `BF16-MLA`; `128K`: **`88.50 MiB < 96 MiB` L2**, `cos = 0.995366–0.995517`), with an honest diagnosis of the `pid_vd` 4-slice redundant `C_packed` read tax (`1,560.58 µs` vs `1,245.18 µs` `BF16-MLA` cold on `sm_120`) and single-pass fusion prescription.
    * **Live GPU Thin-MatMul Roofline Falsification (`N=4096, K=1..64`)**: Proves Pathway-style 2-pass bilinear `FMM` runs **`0.268×–0.377×` (`2.65×–3.73×` slower)** than `cuBLAS BF16` on `Blackwell sm_120` (ridge `155.51 FLOP/B`) and **`0.316×–0.338×`** on `Ada sm_89` (ridge `186.46 FLOP/B`), whereas real **`Kernel #17 MXFP4`** hits **`1.00×–1.45×` faster than `cuBLAS BF16`**.
    * **Real-Model `C16–C18` Empirical Closure (`Qwen3.5-9B` & `Qwen2.5-1.5B`)**: `</think>` Segmented-KL (`β_think=1.2, β_ans=0.35`) drives dissociation **`40.13% → 0.035%`** at **`99.64%`** accuracy, while real `Qwen2.5`/`Qwen3.5` follow CoT **`6/8 (75.0%)`** and wrong CoT **`2/4 (50.0%)`** with `Q3.5` `V ⊂ VA ⊂ VAT` tacit drop **`0.7017`**; `1M`-context hybrid KV ledger compresses `Dense 40L GQA-8 BF16` **`160.00 GiB → 3.465 GiB` (`46.18×`)** under `Qwen4 + #27`; `Fisher-Rao` preserves **`100.0%` `NN@1`** (`0.00e+00` error) vs Euclidean **`66.67%`** on `Q3.5-9B`, and cosine-weighted `360°-JEPA` lifts Top-1 **`33.33% → 81.25%` (`+47.92 pp`)**.
+16. **`v1.5` Fused Single-Pass Absorbed-MLA Milestone — 28th `INT4+FP8` Kernel (`1.00×` Traffic, `4.21×–5.22×` vs `#27`, Beats `FlashMLA-BF16` & `GQA-4/8`) ([`BLACKWELL_FUSED_MLA_KERNEL28_V15.md`](results/blackwell-mla-v15/BLACKWELL_FUSED_MLA_KERNEL28_V15.md))**:
+   * **28th Handwritten Zero-Spill Triton Kernel Family (`122/122` Tests on `Blackwell sm_120`, `12/12` `v1.5` Tests on `Ada RTX 5880 sm_89`, `0` Spills)**: Adds `absorbed_mla_int4_fp8_fused_singlepass_stage1_kernel` + zero-strawman `absorbed_mla_bf16_flash_stage1_kernel` (`FlashMLA-BF16`). Views the exact same `354 B/tok` `uint8` pool as little-endian `int32` (`8` contiguous `INT4` dims/word), eliminating `#27`'s `pid_vd=4` `4.814×` redundant read inflation (`1,704 → 354 B/tok`, `426.0 → 88.50 MiB < 96 MiB` L2 at `128K`). Discovers **`BLOCK_T=64` SMEM lowering saves `80` regs** on `sm_120` (`248 → 168 regs, 0 spills`) and removes `2` spills on `sm_89` (`255 regs, 0 spills`).
+   * **Dual-Silicon `128K` Victory (`H_q=16` & `H_q=64`)**: At `H_q=16, 128K`, hits **`370.69 / 302.43 µs`** (`sk=32` CG **`295.71 µs`**) on `sm_120` (**`4.21× / 5.06×–5.17×` vs `#27`, `1.28× / 1.38×–1.41×` vs `FlashMLA-BF16`, `1.27× / 1.51×–1.54×` vs `GQA-4 BF16`**) and **`368.64 / 324.45 µs`** on `sm_89` (**`4.69× / 5.22×` vs `#27`, `1.35× / 1.27×` vs `FlashMLA-BF16`, `2.14× / 2.13×` vs `GQA-4 BF16`**), `cos = 0.997030`. At `H_q=64, 128K` (`11.57×` smaller than `GQA-8 1,024 MiB`), beats `FlashMLA-BF16` (`1.19× / 1.17×`) & `GQA-8` (`1.04× / 1.03×`) on `sm_120`, and beats `GQA-8` (`1.68× / 1.63×`) on `sm_89`. Real `Qwen2.5-1.5B` `L14` & `Qwen3.5-9B` `L15` SVD-MLA reach `cos(#28 vs #27) = 0.999999` and `cos(#28 vs FlashMLA-BF16) = 0.994824 / 0.992737`.
+   * **Clean Cross-Silicon Thin-MatMul Closure**: `Blackwell #17 MXFP4` `0.950×–1.401×` vs `FMM` `0.271×–0.368×`; `Ada Triton_W4A16_Linear` `1.065×–1.127×` (`K=1..16`) vs `FMM` `0.314×–0.340×`.
 
 ## Real NVIDIA L20 (`sm_89`, `PyTorch 2.11+cu130`, `Triton 3.6.0`) Highlights at `L = 65,536`
 
@@ -78,7 +82,9 @@ Configuration: `B = 4, H_q = 32, H_kv = 4 (GQA 8:1), D = 128, BF16` (`512 MiB` d
 polymorphic-kernel-lab/
   polykern/
     math_ref.py            # Exact FP64 dense & Ark shared-normalizer reference + roofline traffic model
-    triton_kernels.py      # 27 handwritten Triton kernels (BF16, FP8, Paged-Tree, W4A16 MoE, DeltaNet, MXFP4/8, 0-ULP, Slot-Pool, WY Bipolar, RLS, TTT/Titans, 2KB-INT4, Engram, TC-2KB-INT4, Absorbed-MLA INT4+FP8)
+    triton_kernels.py      # 28 handwritten Triton kernels (..., TC-2KB-INT4, Absorbed-MLA INT4+FP8 #27 & Single-Pass Fused #28 + FlashMLA-BF16)
+    frontier_v15.py        # Pure-NumPy FP64 Absorbed-MLA traffic/L2 analysis, int32 nibble proof & SVD absorption
+    blackwell_mla_v15_study.py # Dual-silicon H_q=16/64 5-way MLA vs FlashMLA-BF16, real SVD-MLA & Thin-MatMul runner
     frontier_v14.py        # Pure-NumPy FP64 references for C16-C18 (Segmented-KL, VAT Goodhart, Thin-MatMul Roofline, 1M Hybrid KV, Fisher-Rao, 360-JEPA)
     blackwell_frontier_v14_study.py # Real Qwen3.5-9B & Qwen2.5-1.5B Kernel #27, live FMM vs #17 MXFP4 & C16-C18 runner
     frontier_v13.py        # Pure-NumPy FP64 references for C13-C15 (PMI/PivotRL/Critic N*, Mazur 1/2-Hölder/V-REx, Looped WSP & NCM RVQ)
@@ -105,6 +111,10 @@ polymorphic-kernel-lab/
     blackwell_mxfp_v09_study.py # 18th Fused SwiGLU, 19th 0-ULP Batch-Invariant 192/192 MXFP4 parity & 5.40GiB Pareto study
     blackwell_mxfp_v10_study.py # 20th Slot-Pool Hybrid Continuous-Batching (2,590-2,660 tok/s) & B=1 vs B=16 0-ULP Determinism
   results/
+    blackwell-mla-v15/
+      blackwell_mla_v15.json           # Exp. 16: Blackwell sm_120 Kernel #28 vs #27 vs FlashMLA-BF16, SVD-MLA & Thin-MatMul
+      ada5880_mla_v15.json             # Exp. 16: Ada RTX 5880 sm_89 Kernel #28 vs #27 vs FlashMLA-BF16 & Triton W4A16
+      BLACKWELL_FUSED_MLA_KERNEL28_V15.md # v1.5 empirical single-pass Absorbed-MLA report
     blackwell-frontier-v14/
       blackwell_c16_c18_v14.json       # Exp. 15: Blackwell sm_120 Kernel #27, live FMM vs #17 MXFP4 & C16-C18
       ada5880_kernel27_v14.json        # Exp. 15: Ada RTX 5880 sm_89 (Triton 3.2.0) Kernel #27 & FMM cross-silicon parity
@@ -160,6 +170,7 @@ polymorphic-kernel-lab/
     test_frontier_v12.py   # C9-C12 CPU invariants + Kernels #24-#25 GPU parity & zero-spill tests
     test_frontier_v13.py   # C13-C15 CPU invariants + Kernel #26 Tensor-Core Split-K GPU parity & zero-spill tests
     test_frontier_v14.py   # C16-C18 CPU invariants + Kernel #27 Absorbed-MLA INT4+FP8 GPU parity & zero-spill tests
+    test_frontier_v15.py   # v1.5 traffic/int32/SVD CPU invariants + Kernel #28 & FlashMLA-BF16 GPU parity/zero-spill tests
 ```
 
 ## Quick Start

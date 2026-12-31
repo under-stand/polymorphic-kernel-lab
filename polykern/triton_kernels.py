@@ -6341,3 +6341,442 @@ def triton_absorbed_mla_int4_fp8_decode(
             hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
         return out, hw
     return out
+
+
+
+# ---------------------------------------------------------------------------
+# 28th Kernel Family (v1.5.0):
+#   Fused Single-Pass Absorbed-MLA INT4-Latent + FP8/INT8 Decoupled RoPE
+#   (1.00x KV read traffic, uint8->int32 8-nibble register packing, num_warps=8)
+#   + Zero-Strawman Fused FlashMLA-BF16 Baseline
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _unpack_int4_slice128_bf16(w_i32, sc_fp16, BLOCK_T: tl.constexpr):
+    """Unpack [BLOCK_T, 16] little-endian int32 words (128 offset-8 INT4 dims) -> [BLOCK_T, 128] bf16."""
+    sh = (tl.arange(0, 8) * 4)[None, None, :]
+    q = (((w_i32[:, :, None] >> sh) & 15) - 8).to(tl.bfloat16)
+    q_g = tl.reshape(q, (BLOCK_T, 4, 32))
+    v_g = q_g * sc_fp16.to(tl.bfloat16)[:, :, None]
+    return tl.reshape(v_g, (BLOCK_T, 128))
+
+
+@triton.jit
+def absorbed_mla_int4_fp8_fused_singlepass_stage1_kernel(
+    Q_nope_ptr,       # [B, H_Q, D_C] bf16/fp32
+    C_i32_ptr,        # [B, T, D_C // 8] int32 view of C_packed (uint8)
+    C_scale_ptr,      # [B, T, D_C // 32] fp16
+    Q_rope_ptr,       # [B, H_Q, D_R] bf16/fp32
+    K_rope_q_ptr,     # [B, T, D_R] fp8_e4m3fn or int8
+    K_rope_sc_ptr,    # [B, T] fp16
+    Part_out_ptr,     # [B, H_Q, SPLIT_K, D_C] fp32 (or Out [B, H_Q, D_C] when SPLIT_K==1)
+    Part_lse_ptr,     # [B, H_Q, SPLIT_K] fp32
+    t_len,
+    sm_scale,
+    split_chunk,
+    H_Q: tl.constexpr,
+    D_C: tl.constexpr,
+    D_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """28th kernel (Stage 1): Single-pass fused Absorbed-MLA INT4-latent + FP8-RoPE decode.
+
+    Eliminates Kernel #27's pid_vd=4 redundant Q@C^T recomputation and second C_packed read:
+    every packed KV byte is loaded into registers STRICTLY ONCE (1.00x = 354 B/tok at D_c=512, D_r=64),
+    staying packed as int32 words across online softmax and unpacked on-the-fly for both Q@C^T and P@V.
+    """
+    pid_b = tl.program_id(0)
+    pid_hg = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    t_start = pid_sk * split_chunk
+    t_end = tl.minimum(t_start + split_chunk, t_len)
+
+    offs_h = pid_hg * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H_Q
+    offs_w = tl.arange(0, 16)    # 16 int32 words = 128 INT4 dims
+    offs_g = tl.arange(0, 4)     # 4 Group-32 fp16 scales per 128 dims
+    offs_d = tl.arange(0, 128)
+    offs_r = tl.arange(0, D_R)
+
+    w_dc: tl.constexpr = D_C // 8
+    g_dc: tl.constexpr = D_C // 32
+
+    b_i64 = pid_b.to(tl.int64)
+    cw_batch = b_i64 * t_len * w_dc
+    cs_batch = b_i64 * t_len * g_dc
+    kr_batch = b_i64 * t_len * D_R
+    krs_batch = b_i64 * t_len
+
+    q_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C
+    qr_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_R
+
+    # Preload full Q_nope & Q_rope ONCE outside the token loop
+    q0 = tl.load(Q_nope_ptr + q_base[:, None] + offs_d[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    q1 = tl.load(Q_nope_ptr + q_base[:, None] + (128 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    if D_C == 512:
+        q2 = tl.load(Q_nope_ptr + q_base[:, None] + (256 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+        q3 = tl.load(Q_nope_ptr + q_base[:, None] + (384 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    qr = tl.load(Q_rope_ptr + qr_base[:, None] + offs_r[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+
+    m_i = tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    if D_C == 512:
+        acc2 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+
+    for t0 in range(t_start, t_end, BLOCK_T):
+        ot = t0 + tl.arange(0, BLOCK_T)
+        t_mask = ot < t_end
+        ot_i64 = ot.to(tl.int64)
+        row_w = cw_batch + ot_i64[:, None] * w_dc
+        row_g = cs_batch + ot_i64[:, None] * g_dc
+
+        # Single-pass load of packed INT4 latent words + Group-32 scales into registers
+        w0 = tl.load(C_i32_ptr + row_w + offs_w[None, :], mask=t_mask[:, None], other=0)
+        sc0 = tl.load(C_scale_ptr + row_g + offs_g[None, :], mask=t_mask[:, None], other=0.0)
+        w1 = tl.load(C_i32_ptr + row_w + (16 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+        sc1 = tl.load(C_scale_ptr + row_g + (4 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+
+        c0 = _unpack_int4_slice128_bf16(w0, sc0, BLOCK_T)
+        scores = tl.dot(q0, tl.trans(c0))
+        c1 = _unpack_int4_slice128_bf16(w1, sc1, BLOCK_T)
+        scores = tl.dot(q1, tl.trans(c1), scores)
+
+        if D_C == 512:
+            w2 = tl.load(C_i32_ptr + row_w + (32 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+            sc2 = tl.load(C_scale_ptr + row_g + (8 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+            w3 = tl.load(C_i32_ptr + row_w + (48 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+            sc3 = tl.load(C_scale_ptr + row_g + (12 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+            c2 = _unpack_int4_slice128_bf16(w2, sc2, BLOCK_T)
+            scores = tl.dot(q2, tl.trans(c2), scores)
+            c3 = _unpack_int4_slice128_bf16(w3, sc3, BLOCK_T)
+            scores = tl.dot(q3, tl.trans(c3), scores)
+
+        kr_raw = tl.load(K_rope_q_ptr + kr_batch + ot_i64[:, None] * D_R + offs_r[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+        kr_sc = tl.load(K_rope_sc_ptr + krs_batch + ot_i64, mask=t_mask, other=0.0).to(tl.float32)
+        kr_bf16 = (kr_raw * kr_sc[:, None]).to(tl.bfloat16)
+        scores = tl.dot(qr, tl.trans(kr_bf16), scores)
+        scores = tl.where(t_mask[None, :], scores * sm_scale, -1.0e20)
+
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(t_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        p_bf16 = p.to(tl.bfloat16)
+
+        # Reuse packed w0..w3 & sc0..sc3 already in registers — ZERO second HBM/L2 load!
+        acc0 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w0, sc0, BLOCK_T), acc0 * alpha[:, None])
+        acc1 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w1, sc1, BLOCK_T), acc1 * alpha[:, None])
+        if D_C == 512:
+            acc2 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w2, sc2, BLOCK_T), acc2 * alpha[:, None])
+            acc3 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w3, sc3, BLOCK_T), acc3 * alpha[:, None])
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    if SPLIT_K == 1:
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C
+        tl.store(Part_out_ptr + out_base[:, None] + offs_d[None, :], acc0 * inv_l[:, None], mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (128 + offs_d)[None, :], acc1 * inv_l[:, None], mask=h_mask[:, None])
+        if D_C == 512:
+            tl.store(Part_out_ptr + out_base[:, None] + (256 + offs_d)[None, :], acc2 * inv_l[:, None], mask=h_mask[:, None])
+            tl.store(Part_out_ptr + out_base[:, None] + (384 + offs_d)[None, :], acc3 * inv_l[:, None], mask=h_mask[:, None])
+    else:
+        lse_val = m_i + tl.log(tl.maximum(l_i, 1.0e-30))
+        lse_off = (b_i64 * H_Q + offs_h.to(tl.int64)) * SPLIT_K + pid_sk
+        tl.store(Part_lse_ptr + lse_off, lse_val, mask=h_mask)
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * (SPLIT_K * D_C) + pid_sk * D_C
+        tl.store(Part_out_ptr + out_base[:, None] + offs_d[None, :], acc0 * inv_l[:, None], mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (128 + offs_d)[None, :], acc1 * inv_l[:, None], mask=h_mask[:, None])
+        if D_C == 512:
+            tl.store(Part_out_ptr + out_base[:, None] + (256 + offs_d)[None, :], acc2 * inv_l[:, None], mask=h_mask[:, None])
+            tl.store(Part_out_ptr + out_base[:, None] + (384 + offs_d)[None, :], acc3 * inv_l[:, None], mask=h_mask[:, None])
+
+
+def triton_absorbed_mla_int4_fp8_fused_decode(
+    q_nope: torch.Tensor,
+    c_packed: torch.Tensor,
+    c_scale: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope_q: torch.Tensor,
+    k_rope_scale: torch.Tensor,
+    sm_scale: float = 1.0,
+    block_h: int = 16,
+    block_t: Optional[int] = None,
+    split_k: Optional[int] = None,
+    num_warps: Optional[int] = None,
+    workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 28th zero-spill Triton kernel: single-pass fused Absorbed-MLA INT4+FP8 decode."""
+    bsz, h_q, d_c = q_nope.shape
+    _, t_len, _ = c_packed.shape
+    d_r = int(q_rope.shape[-1])
+    if d_c not in (256, 512):
+        raise ValueError(f"Kernel #28 supports d_c in (256, 512), got {d_c}")
+    if block_h not in (16, 32):
+        raise ValueError(f"block_h must be 16 or 32, got {block_h}")
+    if d_r < 16 or (d_r & (d_r - 1)) != 0:
+        raise ValueError(f"d_r={d_r} must be a power of 2 >= 16")
+
+    eff_block_t = (16 if block_h == 32 else 64) if block_t is None else int(block_t)
+    eff_num_warps = 8 if num_warps is None else int(num_warps)
+    num_hg = triton.cdiv(h_q, block_h)
+    num_tiles = triton.cdiv(t_len, eff_block_t)
+    if split_k is None:
+        eff_split_k = 1 if t_len <= 256 else min(64, num_tiles)
+    else:
+        eff_split_k = int(split_k)
+        if eff_split_k < 1:
+            raise ValueError(f"split_k must be >= 1, got {eff_split_k}")
+    split_chunk = triton.cdiv(num_tiles, eff_split_k) * eff_block_t
+
+    cp_contig = c_packed.contiguous()
+    c_i32 = cp_contig.view(torch.int32)
+    num_v_slices = d_c // 128
+
+    if out is None:
+        out = torch.empty((bsz, h_q, d_c), device=q_nope.device, dtype=torch.float32)
+
+    if eff_split_k == 1:
+        part_out = out
+        part_lse = out
+    elif workspace is not None:
+        part_out, part_lse = workspace
+    else:
+        part_out = torch.empty((bsz, h_q, eff_split_k, d_c), device=q_nope.device, dtype=torch.float32)
+        part_lse = torch.empty((bsz, h_q, eff_split_k), device=q_nope.device, dtype=torch.float32)
+
+    ck1 = absorbed_mla_int4_fp8_fused_singlepass_stage1_kernel[(bsz, num_hg, eff_split_k)](
+        q_nope.contiguous(),
+        c_i32,
+        c_scale.contiguous(),
+        q_rope.contiguous(),
+        k_rope_q.contiguous(),
+        k_rope_scale.contiguous(),
+        part_out,
+        part_lse,
+        t_len,
+        float(sm_scale),
+        split_chunk,
+        H_Q=h_q,
+        D_C=d_c,
+        D_R=d_r,
+        BLOCK_H=block_h,
+        BLOCK_T=eff_block_t,
+        SPLIT_K=eff_split_k,
+        num_warps=eff_num_warps,
+        num_stages=1,
+    )
+    if eff_split_k > 1:
+        ck2 = absorbed_mla_splitk_reduce_kernel[(bsz, h_q, num_v_slices)](
+            part_out,
+            part_lse,
+            out,
+            H_Q=h_q,
+            D_C=d_c,
+            SPLIT_K=eff_split_k,
+            num_warps=4,
+            num_stages=1,
+        )
+    if return_hw_stats:
+        hw = _extract_kernel_hw_stats(ck1)
+        if eff_split_k > 1:
+            hw2 = _extract_kernel_hw_stats(ck2)
+            hw["stage2_n_regs"] = hw2["n_regs"]
+            hw["stage2_n_spills"] = hw2["n_spills"]
+            hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
+        return out, hw
+    return out
+
+
+@triton.jit
+def absorbed_mla_bf16_flash_stage1_kernel(
+    Q_nope_ptr,       # [B, H_Q, D_C] bf16
+    C_kv_ptr,         # [B, T, D_C] bf16
+    Q_rope_ptr,       # [B, H_Q, D_R] bf16
+    K_rope_ptr,       # [B, T, D_R] bf16
+    Part_out_ptr,     # [B, H_Q, SPLIT_K, D_C] fp32
+    Part_lse_ptr,     # [B, H_Q, SPLIT_K] fp32
+    t_len,
+    sm_scale,
+    split_chunk,
+    H_Q: tl.constexpr,
+    D_C: tl.constexpr,
+    D_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Zero-strawman fused single-pass BF16 FlashMLA baseline (reads C_kv & K_rope strictly once)."""
+    pid_b = tl.program_id(0)
+    pid_hg = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    t_start = pid_sk * split_chunk
+    t_end = tl.minimum(t_start + split_chunk, t_len)
+
+    offs_h = pid_hg * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H_Q
+    offs_d = tl.arange(0, 128)
+    offs_r = tl.arange(0, D_R)
+
+    b_i64 = pid_b.to(tl.int64)
+    c_batch = b_i64 * t_len * D_C
+    kr_batch = b_i64 * t_len * D_R
+    q_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C
+    qr_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_R
+
+    q0 = tl.load(Q_nope_ptr + q_base[:, None] + offs_d[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    q1 = tl.load(Q_nope_ptr + q_base[:, None] + (128 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    if D_C == 512:
+        q2 = tl.load(Q_nope_ptr + q_base[:, None] + (256 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+        q3 = tl.load(Q_nope_ptr + q_base[:, None] + (384 + offs_d)[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+    qr = tl.load(Q_rope_ptr + qr_base[:, None] + offs_r[None, :], mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+
+    m_i = tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+    if D_C == 512:
+        acc2 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_H, 128), dtype=tl.float32)
+
+    for t0 in range(t_start, t_end, BLOCK_T):
+        ot = t0 + tl.arange(0, BLOCK_T)
+        t_mask = ot < t_end
+        ot_i64 = ot.to(tl.int64)
+        row_c = c_batch + ot_i64[:, None] * D_C
+
+        c0 = tl.load(C_kv_ptr + row_c + offs_d[None, :], mask=t_mask[:, None], other=0.0).to(tl.bfloat16)
+        c1 = tl.load(C_kv_ptr + row_c + (128 + offs_d)[None, :], mask=t_mask[:, None], other=0.0).to(tl.bfloat16)
+        scores = tl.dot(q0, tl.trans(c0))
+        scores = tl.dot(q1, tl.trans(c1), scores)
+        if D_C == 512:
+            c2 = tl.load(C_kv_ptr + row_c + (256 + offs_d)[None, :], mask=t_mask[:, None], other=0.0).to(tl.bfloat16)
+            c3 = tl.load(C_kv_ptr + row_c + (384 + offs_d)[None, :], mask=t_mask[:, None], other=0.0).to(tl.bfloat16)
+            scores = tl.dot(q2, tl.trans(c2), scores)
+            scores = tl.dot(q3, tl.trans(c3), scores)
+        kr = tl.load(K_rope_ptr + kr_batch + ot_i64[:, None] * D_R + offs_r[None, :], mask=t_mask[:, None], other=0.0).to(tl.bfloat16)
+        scores = tl.dot(qr, tl.trans(kr), scores)
+        scores = tl.where(t_mask[None, :], scores * sm_scale, -1.0e20)
+
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(t_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        p_bf16 = p.to(tl.bfloat16)
+
+        acc0 = tl.dot(p_bf16, c0, acc0 * alpha[:, None])
+        acc1 = tl.dot(p_bf16, c1, acc1 * alpha[:, None])
+        if D_C == 512:
+            acc2 = tl.dot(p_bf16, c2, acc2 * alpha[:, None])
+            acc3 = tl.dot(p_bf16, c3, acc3 * alpha[:, None])
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    if SPLIT_K == 1:
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * D_C
+        tl.store(Part_out_ptr + out_base[:, None] + offs_d[None, :], acc0 * inv_l[:, None], mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (128 + offs_d)[None, :], acc1 * inv_l[:, None], mask=h_mask[:, None])
+        if D_C == 512:
+            tl.store(Part_out_ptr + out_base[:, None] + (256 + offs_d)[None, :], acc2 * inv_l[:, None], mask=h_mask[:, None])
+            tl.store(Part_out_ptr + out_base[:, None] + (384 + offs_d)[None, :], acc3 * inv_l[:, None], mask=h_mask[:, None])
+    else:
+        lse_val = m_i + tl.log(tl.maximum(l_i, 1.0e-30))
+        lse_off = (b_i64 * H_Q + offs_h.to(tl.int64)) * SPLIT_K + pid_sk
+        tl.store(Part_lse_ptr + lse_off, lse_val, mask=h_mask)
+        out_base = (b_i64 * H_Q + offs_h.to(tl.int64)) * (SPLIT_K * D_C) + pid_sk * D_C
+        tl.store(Part_out_ptr + out_base[:, None] + offs_d[None, :], acc0 * inv_l[:, None], mask=h_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (128 + offs_d)[None, :], acc1 * inv_l[:, None], mask=h_mask[:, None])
+        if D_C == 512:
+            tl.store(Part_out_ptr + out_base[:, None] + (256 + offs_d)[None, :], acc2 * inv_l[:, None], mask=h_mask[:, None])
+            tl.store(Part_out_ptr + out_base[:, None] + (384 + offs_d)[None, :], acc3 * inv_l[:, None], mask=h_mask[:, None])
+
+
+def triton_absorbed_mla_bf16_flash_decode(
+    q_nope: torch.Tensor,
+    c_kv: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope: torch.Tensor,
+    sm_scale: float = 1.0,
+    block_h: int = 16,
+    block_t: int = 32,
+    split_k: Optional[int] = None,
+    num_warps: int = 8,
+    workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch fused single-pass BF16 FlashMLA baseline (zero-strawman reference vs Kernel #28)."""
+    bsz, h_q, d_c = q_nope.shape
+    _, t_len, _ = c_kv.shape
+    d_r = int(q_rope.shape[-1])
+    if d_c not in (256, 512):
+        raise ValueError(f"FlashMLA-BF16 baseline supports d_c in (256, 512), got {d_c}")
+
+    num_hg = triton.cdiv(h_q, block_h)
+    num_tiles = triton.cdiv(t_len, block_t)
+    eff_split_k = (1 if t_len <= 256 else min(64, num_tiles)) if split_k is None else int(split_k)
+    split_chunk = triton.cdiv(num_tiles, eff_split_k) * block_t
+    num_v_slices = d_c // 128
+
+    if out is None:
+        out = torch.empty((bsz, h_q, d_c), device=q_nope.device, dtype=torch.float32)
+
+    if eff_split_k == 1:
+        part_out = out
+        part_lse = out
+    elif workspace is not None:
+        part_out, part_lse = workspace
+    else:
+        part_out = torch.empty((bsz, h_q, eff_split_k, d_c), device=q_nope.device, dtype=torch.float32)
+        part_lse = torch.empty((bsz, h_q, eff_split_k), device=q_nope.device, dtype=torch.float32)
+
+    ck1 = absorbed_mla_bf16_flash_stage1_kernel[(bsz, num_hg, eff_split_k)](
+        q_nope.contiguous(),
+        c_kv.contiguous(),
+        q_rope.contiguous(),
+        k_rope.contiguous(),
+        part_out,
+        part_lse,
+        t_len,
+        float(sm_scale),
+        split_chunk,
+        H_Q=h_q,
+        D_C=d_c,
+        D_R=d_r,
+        BLOCK_H=block_h,
+        BLOCK_T=block_t,
+        SPLIT_K=eff_split_k,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if eff_split_k > 1:
+        ck2 = absorbed_mla_splitk_reduce_kernel[(bsz, h_q, num_v_slices)](
+            part_out,
+            part_lse,
+            out,
+            H_Q=h_q,
+            D_C=d_c,
+            SPLIT_K=eff_split_k,
+            num_warps=4,
+            num_stages=1,
+        )
+    if return_hw_stats:
+        hw = _extract_kernel_hw_stats(ck1)
+        if eff_split_k > 1:
+            hw2 = _extract_kernel_hw_stats(ck2)
+            hw["stage2_n_regs"] = hw2["n_regs"]
+            hw["stage2_n_spills"] = hw2["n_spills"]
+            hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
+        return out, hw
+    return out

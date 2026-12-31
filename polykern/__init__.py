@@ -170,8 +170,13 @@ from polykern.frontier_v14 import (
     evaluate_so3_jepa_vs_pixel_equirectangular_np,
     fisher_rao_distance_np,
 )
+from polykern.frontier_v15 import (
+    analyze_absorbed_mla_traffic_and_l2_regime_np,
+    svd_absorb_gqa_layer_to_mla_np,
+    verify_int32_nibble_packing_equivalence_np,
+)
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "__version__",
@@ -313,4 +318,7 @@ __all__ = [
     "evaluate_segmented_think_kl_dissociation_np",
     "evaluate_so3_jepa_vs_pixel_equirectangular_np",
     "fisher_rao_distance_np",
+    "analyze_absorbed_mla_traffic_and_l2_regime_np",
+    "svd_absorb_gqa_layer_to_mla_np",
+    "verify_int32_nibble_packing_equivalence_np",
 ]
