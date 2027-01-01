@@ -7267,3 +7267,310 @@ def triton_ebm_mala_langevin_step(
     if return_hw_stats:
         return (x_next, accepted, energy), _extract_kernel_hw_stats(ck)
     return x_next, accepted, energy
+
+
+# =============================================================================
+# Kernel #31 (v1.7.0): Fused s-means Spherical-Energy Clustering Assignment
+# =============================================================================
+
+
+@triton.jit
+def smeans_spherical_energy_assign_kernel(
+    X_ptr,            # [N, D] fp32
+    CEff_ptr,         # [K, D] fp32 pre-scaled centroids: c_k * (2 + gamma_s / ||c_k||)
+    CBias_ptr,        # [K] fp32 bias: -(1 - lambda_e) * ||c_k||^2
+    Labels_ptr,       # [N] int32
+    BestScore_ptr,    # [N] fp32
+    NewCSum_ptr,      # [K, D] fp32 (used only when ACCUMULATE_CENTROIDS=True)
+    NewCCount_ptr,    # [K] fp32 (used only when ACCUMULATE_CENTROIDS=True)
+    n_points,
+    n_clusters,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ACCUMULATE_CENTROIDS: tl.constexpr,
+):
+    """31st kernel: Fused dual-limb BF16 Tensor-Core s-means assignment (zero [N, K] HBM buffer)."""
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, BLOCK_D)
+    n_mask = offs_n < n_points
+
+    x_ptrs = X_ptr + offs_n[:, None] * BLOCK_D + offs_d[None, :]
+    x = tl.load(x_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+    x_hi = x.to(tl.bfloat16)
+    x_lo = (x - x_hi.to(tl.float32)).to(tl.bfloat16)
+
+    best_score = tl.full((BLOCK_N,), -1.0e30, dtype=tl.float32)
+    best_label = tl.zeros((BLOCK_N,), dtype=tl.int32)
+
+    for k0 in range(0, n_clusters, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < n_clusters
+        ce_ptrs = CEff_ptr + offs_k[:, None] * BLOCK_D + offs_d[None, :]
+        ce = tl.load(ce_ptrs, mask=k_mask[:, None], other=0.0).to(tl.float32)
+        ce_hi = ce.to(tl.bfloat16)
+        ce_lo = (ce - ce_hi.to(tl.float32)).to(tl.bfloat16)
+        bias = tl.load(CBias_ptr + offs_k, mask=k_mask, other=-1.0e30).to(tl.float32)
+
+        scores = (
+            tl.dot(x_hi, tl.trans(ce_hi))
+            + tl.dot(x_hi, tl.trans(ce_lo))
+            + tl.dot(x_lo, tl.trans(ce_hi))
+            + bias[None, :]
+        )
+        scores = tl.where(k_mask[None, :], scores, -1.0e30)
+        tile_max = tl.max(scores, axis=1)
+        tile_arg = tl.argmax(scores, axis=1).to(tl.int32) + k0
+
+        better = tile_max > best_score
+        best_score = tl.where(better, tile_max, best_score)
+        best_label = tl.where(better, tile_arg, best_label)
+
+    tl.store(Labels_ptr + offs_n, best_label, mask=n_mask)
+    tl.store(BestScore_ptr + offs_n, best_score, mask=n_mask)
+
+    if ACCUMULATE_CENTROIDS:
+        x_reload = tl.load(x_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        tl.atomic_add(NewCCount_ptr + best_label, 1.0, mask=n_mask)
+        tl.atomic_add(
+            NewCSum_ptr + best_label[:, None] * BLOCK_D + offs_d[None, :],
+            x_reload,
+            mask=n_mask[:, None],
+        )
+
+
+def triton_smeans_spherical_energy_step(
+    x: torch.Tensor,
+    centroids: torch.Tensor,
+    lambda_e: float = 0.25,
+    gamma_s: float = 0.5,
+    lr: float = 1.0,
+    accumulate: bool = True,
+    block_n: int = 16,
+    block_k: int = 32,
+    num_warps: int = 4,
+    out_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 31st zero-spill Triton kernel: fused s-means spherical-energy assignment & update."""
+    n_points, dim = x.shape
+    n_clusters, c_dim = centroids.shape
+    if dim != c_dim or dim not in (64, 128):
+        raise ValueError(f"Kernel #31 requires matching D in (64, 128), got {dim} and {c_dim}")
+
+    x_f = x.contiguous().float()
+    c_f = centroids.contiguous().float()
+    c_norms = torch.linalg.norm(c_f, dim=1)
+    c_eff = c_f * (2.0 + float(gamma_s) / (c_norms + 1.0e-8)).unsqueeze(1)
+    c_bias = -(1.0 - float(lambda_e)) * (c_norms * c_norms)
+
+    if out_buffers is not None:
+        labels, best_scores, new_c_sum, new_c_count = out_buffers
+        if accumulate:
+            new_c_sum.zero_()
+            new_c_count.zero_()
+    else:
+        labels = torch.empty((n_points,), device=x.device, dtype=torch.int32)
+        best_scores = torch.empty((n_points,), device=x.device, dtype=torch.float32)
+        new_c_sum = torch.zeros((n_clusters, dim), device=x.device, dtype=torch.float32)
+        new_c_count = torch.zeros((n_clusters,), device=x.device, dtype=torch.float32)
+
+    grid = (triton.cdiv(n_points, block_n),)
+    ck = smeans_spherical_energy_assign_kernel[grid](
+        x_f,
+        c_eff.contiguous(),
+        c_bias.contiguous(),
+        labels,
+        best_scores,
+        new_c_sum,
+        new_c_count,
+        n_points,
+        n_clusters,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        BLOCK_D=dim,
+        ACCUMULATE_CENTROIDS=bool(accumulate),
+        num_warps=num_warps,
+        num_stages=1,
+    )
+
+    if accumulate:
+        non_empty = new_c_count > 0.0
+        safe_cnt = torch.clamp(new_c_count, min=1.0).unsqueeze(1)
+        target_c = torch.where(non_empty.unsqueeze(1), new_c_sum / safe_cnt, c_f)
+        next_centroids = (1.0 - float(lr)) * c_f + float(lr) * target_c
+    else:
+        next_centroids = c_f
+
+    if return_hw_stats:
+        return (labels, best_scores, next_centroids), _extract_kernel_hw_stats(ck)
+    return labels, best_scores, next_centroids
+
+
+# =============================================================================
+# Kernel #32 (v1.7.0): Fused Princen-Bradley MDCT + CodeAudio + SynthID + IMDCT
+# =============================================================================
+
+
+def build_mdct_princen_bradley_basis_torch(
+    m_bins: int = 64,
+    device: str | torch.device = "cuda",
+) -> torch.Tensor:
+    """Build exact FP64->FP32 Princen-Bradley sine-window MDCT basis of shape `[2*M, M]`."""
+    win_len = 2 * m_bins
+    n = torch.arange(win_len, dtype=torch.float64)
+    k = torch.arange(m_bins, dtype=torch.float64)
+    window = torch.sin(math.pi / win_len * (n + 0.5))
+    phase = (math.pi / m_bins) * (n[:, None] + 0.5 + 0.5 * m_bins) * (k[None, :] + 0.5)
+    basis = math.sqrt(2.0 / m_bins) * window[:, None] * torch.cos(phase)
+    return basis.to(device=device, dtype=torch.float32).contiguous()
+
+
+def overlap_add_50pct_torch(recon_frames: torch.Tensor) -> torch.Tensor:
+    """50% overlap-add synthesis from `[n_frames, 2*M]` windowed IMDCT frames."""
+    n_frames, win_len = recon_frames.shape
+    hop = win_len // 2
+    out_len = (n_frames + 1) * hop
+    sig = torch.zeros((out_len,), device=recon_frames.device, dtype=torch.float32)
+    idx = torch.arange(win_len, device=recon_frames.device)
+    starts = torch.arange(n_frames, device=recon_frames.device) * hop
+    flat_idx = (starts[:, None] + idx[None, :]).reshape(-1)
+    sig.scatter_add_(0, flat_idx, recon_frames.float().reshape(-1))
+    return sig
+
+
+@triton.jit
+def mdct_codeaudio_synthid_fused_kernel(
+    Frames_ptr,       # [F, 128] fp32
+    Basis_ptr,        # [128, 64] fp32
+    WmKey_ptr,        # [64] fp32 ({-1, 0, +1})
+    CoeffsOut_ptr,    # [F, 64] fp32
+    ReconOut_ptr,     # [F, 128] fp32
+    ZScoreOut_ptr,    # [F] fp32
+    n_frames,
+    wm_strength,
+    quant_max,
+    BLOCK_F: tl.constexpr,
+    WIN_LEN: tl.constexpr,
+    M_BINS: tl.constexpr,
+    EMBED_WM: tl.constexpr,
+    DO_QUANT: tl.constexpr,
+):
+    """32nd kernel: Single-CTA fused MDCT + SynthID spread-spectrum + CodeAudio quant + IMDCT."""
+    pid = tl.program_id(0)
+    offs_f = pid * BLOCK_F + tl.arange(0, BLOCK_F)
+    offs_n = tl.arange(0, WIN_LEN)
+    offs_k = tl.arange(0, M_BINS)
+    f_mask = offs_f < n_frames
+
+    frames = tl.load(
+        Frames_ptr + offs_f[:, None] * WIN_LEN + offs_n[None, :],
+        mask=f_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    basis = tl.load(Basis_ptr + offs_n[:, None] * M_BINS + offs_k[None, :]).to(tl.float32)
+    wm_key = tl.load(WmKey_ptr + offs_k).to(tl.float32)
+
+    f_hi = frames.to(tl.bfloat16)
+    f_lo = (frames - f_hi.to(tl.float32)).to(tl.bfloat16)
+    b_hi = basis.to(tl.bfloat16)
+    b_lo = (basis - b_hi.to(tl.float32)).to(tl.bfloat16)
+
+    coeffs = (
+        tl.dot(f_hi, b_hi)
+        + tl.dot(f_hi, b_lo)
+        + tl.dot(f_lo, b_hi)
+    )
+
+    wm_mask_f = (wm_key != 0.0).to(tl.float32)
+    wm_count = tl.maximum(tl.sum(wm_mask_f), 1.0)
+
+    if EMBED_WM:
+        frame_rms = tl.sqrt(tl.sum(coeffs * coeffs, axis=1) / M_BINS + 1.0e-12)
+        coeffs = coeffs + wm_strength * frame_rms[:, None] * wm_key[None, :]
+
+    if DO_QUANT:
+        abs_c = tl.abs(coeffs)
+        scale = tl.maximum(tl.max(abs_c, axis=1) / quant_max, 1.0e-8)
+        u = coeffs / scale[:, None]
+        q_mag = tl.floor(tl.abs(u) + 0.5)
+        q = q_mag * tl.where(u >= 0.0, 1.0, -1.0)
+        q = tl.minimum(tl.maximum(q, -quant_max), quant_max)
+        coeffs = q * scale[:, None]
+
+    dot_wm = tl.sum(coeffs * wm_key[None, :], axis=1)
+    mid_e = tl.sum((coeffs * coeffs) * wm_mask_f[None, :], axis=1)
+    mid_std = tl.sqrt(mid_e / wm_count + 1.0e-12)
+    z_score = dot_wm / (mid_std * tl.sqrt(wm_count) + 1.0e-12)
+
+    c_hi = coeffs.to(tl.bfloat16)
+    c_lo = (coeffs - c_hi.to(tl.float32)).to(tl.bfloat16)
+    basis_r = tl.load(Basis_ptr + offs_n[:, None] * M_BINS + offs_k[None, :]).to(tl.float32)
+    br_hi = basis_r.to(tl.bfloat16)
+    br_lo = (basis_r - br_hi.to(tl.float32)).to(tl.bfloat16)
+    recon = (
+        tl.dot(c_hi, tl.trans(br_hi))
+        + tl.dot(c_hi, tl.trans(br_lo))
+        + tl.dot(c_lo, tl.trans(br_hi))
+    )
+
+    tl.store(
+        CoeffsOut_ptr + offs_f[:, None] * M_BINS + offs_k[None, :],
+        coeffs,
+        mask=f_mask[:, None],
+    )
+    tl.store(
+        ReconOut_ptr + offs_f[:, None] * WIN_LEN + offs_n[None, :],
+        recon,
+        mask=f_mask[:, None],
+    )
+    tl.store(ZScoreOut_ptr + offs_f, z_score, mask=f_mask)
+
+
+def triton_mdct_codeaudio_synthid(
+    frames: torch.Tensor,
+    basis: torch.Tensor,
+    wm_key: torch.Tensor,
+    wm_strength: float = 0.0,
+    quant_max: float = 0.0,
+    block_f: int = 16,
+    num_warps: int = 8,
+    out_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 32nd zero-spill Triton kernel: fused MDCT + SynthID + CodeAudio quant + IMDCT."""
+    n_frames, win_len = frames.shape
+    m_bins = int(basis.shape[1])
+    if win_len != 128 or m_bins != 64:
+        raise ValueError(f"Kernel #32 supports WIN_LEN=128, M_BINS=64; got ({win_len}, {m_bins})")
+
+    if out_buffers is not None:
+        coeffs_out, recon_out, z_out = out_buffers
+    else:
+        coeffs_out = torch.empty((n_frames, m_bins), device=frames.device, dtype=torch.float32)
+        recon_out = torch.empty((n_frames, win_len), device=frames.device, dtype=torch.float32)
+        z_out = torch.empty((n_frames,), device=frames.device, dtype=torch.float32)
+
+    grid = (triton.cdiv(n_frames, block_f),)
+    ck = mdct_codeaudio_synthid_fused_kernel[grid](
+        frames.contiguous().float(),
+        basis.contiguous().float(),
+        wm_key.contiguous().float(),
+        coeffs_out,
+        recon_out,
+        z_out,
+        n_frames,
+        float(wm_strength),
+        float(quant_max),
+        BLOCK_F=block_f,
+        WIN_LEN=128,
+        M_BINS=64,
+        EMBED_WM=bool(wm_strength > 0.0),
+        DO_QUANT=bool(quant_max > 0.0),
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if return_hw_stats:
+        return (coeffs_out, recon_out, z_out), _extract_kernel_hw_stats(ck)
+    return coeffs_out, recon_out, z_out
