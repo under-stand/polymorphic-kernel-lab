@@ -6780,3 +6780,490 @@ def triton_absorbed_mla_bf16_flash_decode(
             hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
         return out, hw
     return out
+
+
+# =============================================================================
+# Kernel #29 (v1.6.0): Single-Pass Bitmask Tree-Verify Absorbed-MLA INT4+FP8
+#   - Packs R_Q = H_Q * M_tree rows (`row = h * M_tree + m`) into [BLOCK_QH=16, 128]
+#     Tensor-Core tiles so all M_tree candidate nodes share a SINGLE pass over the
+#     354 B/tok historical prefix (88.50 MiB < 96 MiB L2 at 128K).
+#   - Stage 2 merges Split-K prefix partials with the M_tree speculative tree suffix
+#     masked strictly by a 1-int32 ancestor bitmask (`0` HBM 2D mask bytes).
+# =============================================================================
+
+@triton.jit
+def absorbed_mla_int4_fp8_tree_prefix_stage1_kernel(
+    Q_nope_flat_ptr,  # [B, R_Q, D_C] bf16/fp32 where R_Q = H_Q * M_TREE
+    C_i32_ptr,        # [B, T_prefix, D_C // 8] int32 view of C_packed (uint8)
+    C_scale_ptr,      # [B, T_prefix, D_C // 32] fp16
+    Q_rope_flat_ptr,  # [B, R_Q, D_R] bf16/fp32
+    K_rope_q_ptr,     # [B, T_prefix, D_R] fp8_e4m3fn or int8
+    K_rope_sc_ptr,    # [B, T_prefix] fp16
+    Part_out_ptr,     # [B, R_Q, SPLIT_K, D_C] fp32
+    Part_lse_ptr,     # [B, R_Q, SPLIT_K] fp32
+    t_prefix,
+    sm_scale,
+    split_chunk,
+    R_Q: tl.constexpr,
+    D_C: tl.constexpr,
+    D_R: tl.constexpr,
+    BLOCK_QH: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """29th kernel (Stage 1): Single-pass INT4+FP8 Absorbed-MLA prefix pass for speculative trees."""
+    pid_b = tl.program_id(0)
+    pid_qg = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+
+    t_start = pid_sk * split_chunk
+    t_end = tl.minimum(t_start + split_chunk, t_prefix)
+
+    offs_q = pid_qg * BLOCK_QH + tl.arange(0, BLOCK_QH)
+    q_mask = offs_q < R_Q
+    offs_w = tl.arange(0, 16)
+    offs_g = tl.arange(0, 4)
+    offs_d = tl.arange(0, 128)
+    offs_r = tl.arange(0, D_R)
+
+    w_dc: tl.constexpr = D_C // 8
+    g_dc: tl.constexpr = D_C // 32
+
+    b_i64 = pid_b.to(tl.int64)
+    cw_batch = b_i64 * t_prefix * w_dc
+    cs_batch = b_i64 * t_prefix * g_dc
+    kr_batch = b_i64 * t_prefix * D_R
+    krs_batch = b_i64 * t_prefix
+
+    q_base = (b_i64 * R_Q + offs_q.to(tl.int64)) * D_C
+    qr_base = (b_i64 * R_Q + offs_q.to(tl.int64)) * D_R
+
+    q0 = tl.load(Q_nope_flat_ptr + q_base[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0).to(tl.bfloat16)
+    q1 = tl.load(Q_nope_flat_ptr + q_base[:, None] + (128 + offs_d)[None, :], mask=q_mask[:, None], other=0.0).to(tl.bfloat16)
+    if D_C == 512:
+        q2 = tl.load(Q_nope_flat_ptr + q_base[:, None] + (256 + offs_d)[None, :], mask=q_mask[:, None], other=0.0).to(tl.bfloat16)
+        q3 = tl.load(Q_nope_flat_ptr + q_base[:, None] + (384 + offs_d)[None, :], mask=q_mask[:, None], other=0.0).to(tl.bfloat16)
+    qr = tl.load(Q_rope_flat_ptr + qr_base[:, None] + offs_r[None, :], mask=q_mask[:, None], other=0.0).to(tl.bfloat16)
+
+    m_i = tl.full((BLOCK_QH,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_QH,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_QH, 128), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_QH, 128), dtype=tl.float32)
+    if D_C == 512:
+        acc2 = tl.zeros((BLOCK_QH, 128), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_QH, 128), dtype=tl.float32)
+
+    for t0 in range(t_start, t_end, BLOCK_T):
+        ot = t0 + tl.arange(0, BLOCK_T)
+        t_mask = ot < t_end
+        ot_i64 = ot.to(tl.int64)
+        row_w = cw_batch + ot_i64[:, None] * w_dc
+        row_g = cs_batch + ot_i64[:, None] * g_dc
+
+        w0 = tl.load(C_i32_ptr + row_w + offs_w[None, :], mask=t_mask[:, None], other=0)
+        sc0 = tl.load(C_scale_ptr + row_g + offs_g[None, :], mask=t_mask[:, None], other=0.0)
+        w1 = tl.load(C_i32_ptr + row_w + (16 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+        sc1 = tl.load(C_scale_ptr + row_g + (4 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+
+        c0 = _unpack_int4_slice128_bf16(w0, sc0, BLOCK_T)
+        scores = tl.dot(q0, tl.trans(c0))
+        c1 = _unpack_int4_slice128_bf16(w1, sc1, BLOCK_T)
+        scores = tl.dot(q1, tl.trans(c1), scores)
+
+        if D_C == 512:
+            w2 = tl.load(C_i32_ptr + row_w + (32 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+            sc2 = tl.load(C_scale_ptr + row_g + (8 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+            w3 = tl.load(C_i32_ptr + row_w + (48 + offs_w)[None, :], mask=t_mask[:, None], other=0)
+            sc3 = tl.load(C_scale_ptr + row_g + (12 + offs_g)[None, :], mask=t_mask[:, None], other=0.0)
+            c2 = _unpack_int4_slice128_bf16(w2, sc2, BLOCK_T)
+            scores = tl.dot(q2, tl.trans(c2), scores)
+            c3 = _unpack_int4_slice128_bf16(w3, sc3, BLOCK_T)
+            scores = tl.dot(q3, tl.trans(c3), scores)
+
+        kr_raw = tl.load(K_rope_q_ptr + kr_batch + ot_i64[:, None] * D_R + offs_r[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+        kr_sc = tl.load(K_rope_sc_ptr + krs_batch + ot_i64, mask=t_mask, other=0.0).to(tl.float32)
+        kr_bf16 = (kr_raw * kr_sc[:, None]).to(tl.bfloat16)
+        scores = tl.dot(qr, tl.trans(kr_bf16), scores)
+        scores = tl.where(t_mask[None, :], scores * sm_scale, -1.0e20)
+
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(t_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        p_bf16 = p.to(tl.bfloat16)
+
+        acc0 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w0, sc0, BLOCK_T), acc0 * alpha[:, None])
+        acc1 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w1, sc1, BLOCK_T), acc1 * alpha[:, None])
+        if D_C == 512:
+            acc2 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w2, sc2, BLOCK_T), acc2 * alpha[:, None])
+            acc3 = tl.dot(p_bf16, _unpack_int4_slice128_bf16(w3, sc3, BLOCK_T), acc3 * alpha[:, None])
+        m_i = m_new
+
+    inv_l = 1.0 / tl.maximum(l_i, 1.0e-30)
+    lse_val = tl.where(l_i > 0.0, m_i + tl.log(tl.maximum(l_i, 1.0e-30)), -1.0e30)
+    lse_off = (b_i64 * R_Q + offs_q.to(tl.int64)) * SPLIT_K + pid_sk
+    tl.store(Part_lse_ptr + lse_off, lse_val, mask=q_mask)
+
+    out_base = (b_i64 * R_Q + offs_q.to(tl.int64)) * (SPLIT_K * D_C) + pid_sk * D_C
+    tl.store(Part_out_ptr + out_base[:, None] + offs_d[None, :], acc0 * inv_l[:, None], mask=q_mask[:, None])
+    tl.store(Part_out_ptr + out_base[:, None] + (128 + offs_d)[None, :], acc1 * inv_l[:, None], mask=q_mask[:, None])
+    if D_C == 512:
+        tl.store(Part_out_ptr + out_base[:, None] + (256 + offs_d)[None, :], acc2 * inv_l[:, None], mask=q_mask[:, None])
+        tl.store(Part_out_ptr + out_base[:, None] + (384 + offs_d)[None, :], acc3 * inv_l[:, None], mask=q_mask[:, None])
+
+
+@triton.jit
+def absorbed_mla_tree_splitk_suffix_reduce_kernel(
+    Part_out_ptr,     # [B, R_Q, SPLIT_K, D_C] fp32
+    Part_lse_ptr,     # [B, R_Q, SPLIT_K] fp32
+    Q_nope_flat_ptr,  # [B, R_Q, D_C] bf16/fp32
+    Q_rope_flat_ptr,  # [B, R_Q, D_R] bf16/fp32
+    C_tree_ptr,       # [B, M_TREE, D_C] bf16/fp32
+    K_rope_tree_ptr,  # [B, M_TREE, D_R] bf16/fp32
+    Anc_mask_ptr,     # [B, M_TREE] int32 bitmask (bit j = 1 iff node j is ancestor-or-self of m)
+    Out_ptr,          # [B, M_TREE, H_Q, D_C] fp32
+    sm_scale,
+    H_Q: tl.constexpr,
+    M_TREE: tl.constexpr,
+    D_C: tl.constexpr,
+    D_R: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    HAS_PREFIX: tl.constexpr,
+):
+    """29th kernel (Stage 2): Reduce Split-K prefix + exact 1-int32 bitmask tree-suffix merge."""
+    pid_b = tl.program_id(0)
+    pid_rq = tl.program_id(1)
+    pid_vd = tl.program_id(2)
+
+    b_i64 = pid_b.to(tl.int64)
+    rq_i64 = pid_rq.to(tl.int64)
+    h_idx = pid_rq // M_TREE
+    m_idx = pid_rq % M_TREE
+    offs_d = tl.arange(0, 128)
+    vd_off = pid_vd * 128 + offs_d
+
+    # 1. Exact online reduction over Split-K prefix partials (when prefix non-empty)
+    m_pref = -1.0e30
+    l_pref = 0.0
+    acc_pref = tl.zeros((128,), dtype=tl.float32)
+    if HAS_PREFIX:
+        lse_base = (b_i64 * (H_Q * M_TREE) + rq_i64) * SPLIT_K
+        out_base = (b_i64 * (H_Q * M_TREE) + rq_i64) * (SPLIT_K * D_C)
+        for sk in range(0, SPLIT_K):
+            lse_k = tl.load(Part_lse_ptr + lse_base + sk)
+            valid = lse_k > -1.0e29
+            m_new = tl.maximum(m_pref, lse_k)
+            alpha = tl.where(m_pref > -1.0e29, tl.exp(m_pref - m_new), 0.0)
+            w_k = tl.where(valid, tl.exp(lse_k - m_new), 0.0)
+            p_v = tl.load(Part_out_ptr + out_base + sk * D_C + vd_off)
+            acc_pref = acc_pref * alpha + p_v * w_k
+            l_pref = l_pref * alpha + w_k
+            m_pref = m_new
+
+    # 2. Exact speculative tree-suffix attention using 1-int32 ancestor bitmask (0 HBM mask matrix)
+    anc_i32 = tl.load(Anc_mask_ptr + b_i64 * M_TREE + m_idx)
+    q_row_base = (b_i64 * (H_Q * M_TREE) + rq_i64) * D_C
+    qr_row_base = (b_i64 * (H_Q * M_TREE) + rq_i64) * D_R
+    ct_batch = b_i64 * M_TREE * D_C
+    kt_batch = b_i64 * M_TREE * D_R
+
+    m_all = m_pref
+    l_all = l_pref
+    acc_all = acc_pref
+
+    for j in range(0, M_TREE):
+        is_anc = ((anc_i32 >> j) & 1) != 0
+        if is_anc:
+            dot_val = 0.0
+            for d0 in tl.static_range(0, D_C, 128):
+                qd = tl.load(Q_nope_flat_ptr + q_row_base + d0 + offs_d).to(tl.float32)
+                cd = tl.load(C_tree_ptr + ct_batch + j * D_C + d0 + offs_d).to(tl.float32)
+                dot_val += tl.sum(qd * cd, axis=0)
+            offs_r = tl.arange(0, D_R)
+            qrd = tl.load(Q_rope_flat_ptr + qr_row_base + offs_r).to(tl.float32)
+            krd = tl.load(K_rope_tree_ptr + kt_batch + j * D_R + offs_r).to(tl.float32)
+            score_j = (dot_val + tl.sum(qrd * krd, axis=0)) * sm_scale
+
+            m_new = tl.maximum(m_all, score_j)
+            alpha = tl.where(m_all > -1.0e29, tl.exp(m_all - m_new), 0.0)
+            p_j = tl.exp(score_j - m_new)
+            v_slice = tl.load(C_tree_ptr + ct_batch + j * D_C + vd_off).to(tl.float32)
+            acc_all = acc_all * alpha + v_slice * p_j
+            l_all = l_all * alpha + p_j
+            m_all = m_new
+
+    out_off = ((b_i64 * M_TREE + m_idx) * H_Q + h_idx) * D_C + vd_off
+    tl.store(Out_ptr + out_off, acc_all / tl.maximum(l_all, 1.0e-30))
+
+
+def triton_absorbed_mla_int4_fp8_tree_verify(
+    q_nope: torch.Tensor,
+    c_packed: torch.Tensor,
+    c_scale: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope_q: torch.Tensor,
+    k_rope_scale: torch.Tensor,
+    c_tree: torch.Tensor,
+    k_rope_tree: torch.Tensor,
+    anc_mask_i32: torch.Tensor,
+    sm_scale: float = 1.0,
+    block_qh: int = 16,
+    block_t: int = 64,
+    split_k: Optional[int] = None,
+    num_warps: int = 8,
+    workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[torch.Tensor] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 29th zero-spill Triton kernel: single-pass bitmask tree-verify Absorbed-MLA INT4+FP8."""
+    bsz, m_tree, h_q, d_c = q_nope.shape
+    t_prefix = int(c_packed.shape[1])
+    d_r = int(q_rope.shape[-1])
+    if d_c not in (256, 512):
+        raise ValueError(f"Kernel #29 supports d_c in (256, 512), got {d_c}")
+    if m_tree < 1 or m_tree > 16:
+        raise ValueError(f"m_tree must be in [1, 16], got {m_tree}")
+    if block_qh != 16:
+        raise ValueError(f"block_qh must be 16 for zero-spill Tensor-Core tile, got {block_qh}")
+    if d_r < 16 or (d_r & (d_r - 1)) != 0:
+        raise ValueError(f"d_r={d_r} must be a power of 2 >= 16")
+
+    r_q = h_q * m_tree
+    num_qg = triton.cdiv(r_q, block_qh)
+    has_prefix = t_prefix > 0
+    num_tiles = triton.cdiv(t_prefix, block_t) if has_prefix else 1
+    if split_k is None:
+        eff_split_k = 1 if (not has_prefix or t_prefix <= 256) else min(32, num_tiles)
+    else:
+        eff_split_k = int(split_k)
+        if eff_split_k < 1:
+            raise ValueError(f"split_k must be >= 1, got {eff_split_k}")
+    split_chunk = triton.cdiv(num_tiles, eff_split_k) * block_t if has_prefix else 0
+
+    q_nope_flat = q_nope.permute(0, 2, 1, 3).contiguous().view(bsz, r_q, d_c)
+    q_rope_flat = q_rope.permute(0, 2, 1, 3).contiguous().view(bsz, r_q, d_r)
+
+    if out is None:
+        out = torch.empty((bsz, m_tree, h_q, d_c), device=q_nope.device, dtype=torch.float32)
+
+    if workspace is not None:
+        part_out, part_lse = workspace
+    else:
+        part_out = torch.empty((bsz, r_q, eff_split_k, d_c), device=q_nope.device, dtype=torch.float32)
+        part_lse = torch.empty((bsz, r_q, eff_split_k), device=q_nope.device, dtype=torch.float32)
+
+    ck1 = None
+    if has_prefix:
+        c_i32 = c_packed.contiguous().view(torch.int32)
+        ck1 = absorbed_mla_int4_fp8_tree_prefix_stage1_kernel[(bsz, num_qg, eff_split_k)](
+            q_nope_flat,
+            c_i32,
+            c_scale.contiguous(),
+            q_rope_flat,
+            k_rope_q.contiguous(),
+            k_rope_scale.contiguous(),
+            part_out,
+            part_lse,
+            t_prefix,
+            float(sm_scale),
+            split_chunk,
+            R_Q=r_q,
+            D_C=d_c,
+            D_R=d_r,
+            BLOCK_QH=block_qh,
+            BLOCK_T=block_t,
+            SPLIT_K=eff_split_k,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+
+    ck2 = absorbed_mla_tree_splitk_suffix_reduce_kernel[(bsz, r_q, d_c // 128)](
+        part_out,
+        part_lse,
+        q_nope_flat,
+        q_rope_flat,
+        c_tree.contiguous(),
+        k_rope_tree.contiguous(),
+        anc_mask_i32.contiguous(),
+        out,
+        float(sm_scale),
+        H_Q=h_q,
+        M_TREE=m_tree,
+        D_C=d_c,
+        D_R=d_r,
+        SPLIT_K=eff_split_k,
+        HAS_PREFIX=has_prefix,
+        num_warps=4,
+        num_stages=1,
+    )
+
+    if return_hw_stats:
+        hw2 = _extract_kernel_hw_stats(ck2)
+        if ck1 is not None:
+            hw = _extract_kernel_hw_stats(ck1)
+            hw["stage2_n_regs"] = hw2["n_regs"]
+            hw["stage2_n_spills"] = hw2["n_spills"]
+            hw["n_spills"] = max(hw["n_spills"], hw2["n_spills"])
+        else:
+            hw = hw2
+        return out, hw
+    return out
+
+
+# =============================================================================
+# Kernel #30 (v1.6.0): Single-CTA Fused EBM MALA / ULA Langevin Step
+# =============================================================================
+
+@triton.jit
+def ebm_mala_langevin_fused_step_kernel(
+    X_ptr,            # [N, D] fp32
+    Means_ptr,        # [K, D] fp32
+    LogW_ptr,         # [K] fp32
+    Noise_ptr,        # [N, D] fp32 standard normal
+    U_rand_ptr,       # [N] fp32 uniform (0, 1)
+    X_next_ptr,       # [N, D] fp32
+    Accepted_ptr,     # [N] fp32 (0.0 / 1.0)
+    Energy_ptr,       # [N] fp32
+    n_chains,
+    step_size,
+    sqrt_step,
+    inv_var,
+    K_MODES: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    USE_MH: tl.constexpr,
+):
+    """30th kernel: Single-CTA fused EBM Metropolis-Adjusted Langevin (MALA) / ULA MCMC step."""
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, BLOCK_D)
+    n_mask = offs_n < n_chains
+
+    row_off = offs_n[:, None] * BLOCK_D + offs_d[None, :]
+    x = tl.load(X_ptr + row_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+    z = tl.load(Noise_ptr + row_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+
+    m_x = tl.full((BLOCK_N,), -1.0e30, dtype=tl.float32)
+    l_x = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    mu_acc_x = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+
+    for k in range(0, K_MODES):
+        mu_k = tl.load(Means_ptr + k * BLOCK_D + offs_d).to(tl.float32)
+        lw_k = tl.load(LogW_ptr + k).to(tl.float32)
+        diff = x - mu_k[None, :]
+        dist2 = tl.sum(diff * diff, axis=1)
+        log_comp = lw_k - 0.5 * dist2 * inv_var
+        m_new = tl.maximum(m_x, log_comp)
+        alpha = tl.where(m_x > -1.0e29, tl.exp(m_x - m_new), 0.0)
+        w = tl.exp(log_comp - m_new)
+        mu_acc_x = mu_acc_x * alpha[:, None] + w[:, None] * mu_k[None, :]
+        l_x = l_x * alpha + w
+        m_x = m_new
+
+    e_x = -(m_x + tl.log(tl.maximum(l_x, 1.0e-30)))
+    mu_bar_x = mu_acc_x / tl.maximum(l_x, 1.0e-30)[:, None]
+    score_x = (mu_bar_x - x) * inv_var
+
+    drift_x = 0.5 * step_size * score_x
+    y = x + drift_x + sqrt_step * z
+
+    if USE_MH:
+        m_y = tl.full((BLOCK_N,), -1.0e30, dtype=tl.float32)
+        l_y = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        mu_acc_y = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+
+        for k in range(0, K_MODES):
+            mu_k = tl.load(Means_ptr + k * BLOCK_D + offs_d).to(tl.float32)
+            lw_k = tl.load(LogW_ptr + k).to(tl.float32)
+            diff = y - mu_k[None, :]
+            dist2 = tl.sum(diff * diff, axis=1)
+            log_comp = lw_k - 0.5 * dist2 * inv_var
+            m_new = tl.maximum(m_y, log_comp)
+            alpha = tl.where(m_y > -1.0e29, tl.exp(m_y - m_new), 0.0)
+            w = tl.exp(log_comp - m_new)
+            mu_acc_y = mu_acc_y * alpha[:, None] + w[:, None] * mu_k[None, :]
+            l_y = l_y * alpha + w
+            m_y = m_new
+
+        e_y = -(m_y + tl.log(tl.maximum(l_y, 1.0e-30)))
+        mu_bar_y = mu_acc_y / tl.maximum(l_y, 1.0e-30)[:, None]
+        score_y = (mu_bar_y - y) * inv_var
+
+        fwd = y - x - drift_x
+        bwd = x - y - 0.5 * step_size * score_y
+        inv_2tau = 0.5 / step_size
+        log_q_fwd = -tl.sum(fwd * fwd, axis=1) * inv_2tau
+        log_q_bwd = -tl.sum(bwd * bwd, axis=1) * inv_2tau
+        log_alpha = -e_y + e_x + log_q_bwd - log_q_fwd
+
+        u = tl.load(U_rand_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+        accept = tl.log(tl.maximum(u, 1.0e-30)) < tl.minimum(0.0, log_alpha)
+        x_out = tl.where(accept[:, None], y, x)
+        acc_out = accept.to(tl.float32)
+        e_out = tl.where(accept, e_y, e_x)
+    else:
+        x_out = y
+        acc_out = tl.full((BLOCK_N,), 1.0, dtype=tl.float32)
+        e_out = e_x
+
+    tl.store(X_next_ptr + row_off, x_out, mask=n_mask[:, None])
+    tl.store(Accepted_ptr + offs_n, acc_out, mask=n_mask)
+    tl.store(Energy_ptr + offs_n, e_out, mask=n_mask)
+
+
+def triton_ebm_mala_langevin_step(
+    x: torch.Tensor,
+    means: torch.Tensor,
+    log_weights: torch.Tensor,
+    noise: torch.Tensor,
+    u_rand: torch.Tensor,
+    step_size: float,
+    inv_var: float = 1.0,
+    use_mh: bool = True,
+    block_n: int = 32,
+    num_warps: int = 4,
+    out_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    return_hw_stats: bool = False,
+):
+    """Launch 30th zero-spill Triton kernel: fused single-CTA EBM MALA / ULA Langevin step."""
+    n_chains, dim = x.shape
+    k_modes = int(means.shape[0])
+    if dim not in (16, 32, 64):
+        raise ValueError(f"Kernel #30 supports D in (16, 32, 64), got {dim}")
+    if k_modes < 1 or k_modes > 32:
+        raise ValueError(f"k_modes must be in [1, 32], got {k_modes}")
+    if step_size <= 0.0 or inv_var <= 0.0:
+        raise ValueError("step_size and inv_var must be > 0")
+
+    if out_buffers is not None:
+        x_next, accepted, energy = out_buffers
+    else:
+        x_next = torch.empty_like(x)
+        accepted = torch.empty((n_chains,), device=x.device, dtype=torch.float32)
+        energy = torch.empty((n_chains,), device=x.device, dtype=torch.float32)
+
+    grid = (triton.cdiv(n_chains, block_n),)
+    ck = ebm_mala_langevin_fused_step_kernel[grid](
+        x.contiguous(),
+        means.contiguous(),
+        log_weights.contiguous(),
+        noise.contiguous(),
+        u_rand.contiguous(),
+        x_next,
+        accepted,
+        energy,
+        n_chains,
+        float(step_size),
+        float(step_size ** 0.5),
+        float(inv_var),
+        K_MODES=k_modes,
+        BLOCK_N=block_n,
+        BLOCK_D=dim,
+        USE_MH=bool(use_mh),
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if return_hw_stats:
+        return (x_next, accepted, energy), _extract_kernel_hw_stats(ck)
+    return x_next, accepted, energy
